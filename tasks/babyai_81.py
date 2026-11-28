@@ -185,7 +185,7 @@ if __name__ == "__main__":
     np.random.seed(seed)
     torch.use_deterministic_algorithms(True)
 
-    experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_f"
+    experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_g"
     if args.st_train:
         experiment_path += "_stmean"
     if args.reward_scaling:
@@ -202,8 +202,8 @@ if __name__ == "__main__":
     tokenizer = Text_Tokenizer(max_vocab_size=vocab_size)
     tokenizer.load(f"{experiment_path}/parameters")
 
-    # game_ids = ["BabyAI-MiniBossLevel-v0"] * 512
-    game_ids = ["BabyAI-UnblockPickup-v0"] * 128 + ["BabyAI-SynthLoc-v0"] * 128 + ["BabyAI-GoToSeqS5R2-v0"] * 128 + ["BabyAI-SynthSeq-v0"] * 128
+    game_ids = ["BabyAI-MiniBossLevel-v0"] * 512
+    # game_ids = ["BabyAI-UnblockPickup-v0"] * 128 + ["BabyAI-SynthLoc-v0"] * 128 + ["BabyAI-GoToSeqS5R2-v0"] * 128 + ["BabyAI-SynthSeq-v0"] * 128
     # compact missions: longest possible BossLevel mission is 27 tokens, total vocab ~58 words
     env = Multi_Environment(
         game_ids=game_ids,
@@ -227,7 +227,7 @@ if __name__ == "__main__":
     if args.scale == "small":
         hidden_size = 128
         embedding_dim = 32
-        node_dim = 32
+        node_dim = 64
         C = 3
         layers = [1, 1, 1]
         memory_dim = hidden_size
@@ -236,10 +236,10 @@ if __name__ == "__main__":
         minibatch_size = 8
         rollout_length = 84
     elif args.scale == "medium":
-        # 12GB VRAM
+        # 21GB VRAM
         hidden_size = 256
         embedding_dim = 32
-        node_dim = 32
+        node_dim = 128
         C = 7
         layers = [1, 1, 1, 1]
         memory_dim = hidden_size
@@ -248,16 +248,16 @@ if __name__ == "__main__":
         minibatch_size = 12
         rollout_length = 256
     else:
-        # large 30GB VRAM
+        # large 28GB VRAM
         hidden_size = 256
         embedding_dim = 32
-        node_dim = 32
+        node_dim = 128
         C = 7
         layers = [1, 1, 1, 1]
         memory_dim = hidden_size
         cnn_channels = 128
         cnn_blocks = 2
-        minibatch_size = 24
+        minibatch_size = 16
         rollout_length = 256
 
     parameters_path = f"{experiment_path}/parameters"
