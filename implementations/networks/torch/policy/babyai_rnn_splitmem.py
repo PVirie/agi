@@ -5,6 +5,7 @@ import numpy as np
 from interfaces.network import Actor_Network, Policy_Value_Network
 from implementations.networks.torch.components.base import Categorical_With_Mask
 from implementations.networks.torch.components.std_conv import FiLMMiniGridCNN
+from implementations.networks.torch.components.std_resnet import ResNet
 from implementations.networks.torch.components.std_lstm import Sample_Type, Straight_Through_Recurrent_Cell
 from implementations.networks.torch.components.transformer import InstructionTransformer, Cross_Modal_Fusion, get_padding_mask
 from implementations.networks.torch.policy.base import Policy_Core as Base_Policy_Core
@@ -31,7 +32,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
                  persistence_path=None, first_load_path=None):
         """
         Pipeline per step:
-            graph context (head + edge nodes) -> transformer ----------------------+
+            graph context (head + edge nodes) -> ResNet ---------------------------+
             instruction, inventory -> embedding -> transformer (graph cond token) --+-> cross-modal fusion -> latent
             obs -> FiLM CNN (conditioned on the instruction CLS) -------------------+
             latent (+ prev ext action), prev memory state, prev internal output
@@ -46,6 +47,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         memory_dim: per-layer recurrent state width (default hidden_size), scaled independently of the hidden units
         (cf. BabyAI 1.1's 2048-d memory); the memory stack rides in every context and action, so it costs len(layers) * memory_dim floats per step.
         It must be at least node_dim, since the write value is cut from the top layer's state.
+        With memory_dim == node_dim the write value is the whole top layer's state (no private memory).
         fusion_queries, fusion_layers: learned queries and cross-attention layers of the fusion read
         """
         memory_dim = memory_dim if memory_dim is not None else hidden_size
@@ -100,12 +102,12 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         self.inv_pos = self.goal_pos + goal_size
         self.obs_pos = self.inv_pos + inventory_size
 
-        self._build_encoder(cnn_channels, cnn_blocks, fusion_queries, fusion_layers)
+        self._build_encoder(cnn_channels, cnn_blocks, fusion_queries, fusion_layers, layers)
 
         # internal heads [int flag, edge_1, edge_2] live in the cell: their samples feed back into the recurrence.
         # the previous ext action is a plain input: its effect goes through the environment, which is not differentiable
         self.recurrent_cell = Straight_Through_Recurrent_Cell(
-            output_dims=hidden_size * 2,
+            output_dims=hidden_size,
             input_dims=hidden_size + ext_action_size,
             hidden_dims=self.memory_dim,
             layers=[hidden_size for _ in layers],
@@ -118,13 +120,13 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         )
 
         self.head_ext = nn.Sequential(
-            nn.Linear(hidden_size * 2, hidden_size),
+            nn.Linear(hidden_size, hidden_size),
             nn.GELU(),
             nn.Linear(hidden_size, ext_action_size)
         )
 
         self.head_value = nn.Sequential(
-            nn.Linear(hidden_size * 2, hidden_size),
+            nn.Linear(hidden_size, hidden_size),
             nn.GELU(),
             nn.Linear(hidden_size, value_size)
         )
@@ -134,7 +136,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         self.eval()
 
 
-    def _build_encoder(self, cnn_channels, cnn_blocks, fusion_queries, fusion_layers):
+    def _build_encoder(self, cnn_channels, cnn_blocks, fusion_queries, fusion_layers, layers):
         # the per-step encoder used by encode(); reads the size attributes set in __init__
         dict_size, embedding_dim, pad_token_id = self.dict_size, self.embedding_dim, self.pad_token_id
         hidden_size, node_dim = self.hidden_size, self.node_dim
@@ -156,16 +158,12 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
             cond_dim=hidden_size,  # graph context token lets memory select which mission clause to attend
         )
 
-        # graph summary: self-attention over the node slots; the PE tells slot 0 (head) from the edge slots
-        self.internal_state_feature_extraction = InstructionTransformer(
-            input_dim=node_dim,
-            d_model=hidden_size,
-            nhead=4,
-            num_layers=2,
-            dropout=0.0,
-            max_len=internal_state_size,
-            use_pe=True,
-            pooling="cls",
+        # graph summary over the flattened context, so it keeps which slot holds which node
+        self.internal_state_feature_extraction = ResNet(
+            output_dims=hidden_size,
+            input_dims=internal_state_size * node_dim,
+            hidden_dims=hidden_size,
+            layers=[hidden_size for _ in layers]
         )
 
         # vision conditioned via FiLM on the graph-aware instruction features
@@ -234,10 +232,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         batch_size, context_size = internal_state.shape[:2]
         n = batch_size * context_size
 
-        graph_nodes = internal_state.reshape(batch_size, context_size, self.internal_state_size, self.node_dim)
-        graph_summary = self.internal_state_feature_extraction(
-            graph_nodes, graph_nodes.new_ones(batch_size, context_size, self.internal_state_size)
-        )  # (batch_size, context_size, hidden_size)
+        graph_summary = self.internal_state_feature_extraction(internal_state)  # (batch_size, context_size, hidden_size)
 
         goal_inv = torch.concat([goal, inv], dim=-1)  # (batch_size, context_size, goal_size + inventory_size)
         padding_mask = get_padding_mask(goal_inv, self.pad_token_id)  # (batch_size, context_size, goal_size + inventory_size)

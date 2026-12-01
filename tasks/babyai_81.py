@@ -185,7 +185,7 @@ if __name__ == "__main__":
     np.random.seed(seed)
     torch.use_deterministic_algorithms(True)
 
-    experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_g"
+    experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_h"
     if args.st_train:
         experiment_path += "_stmean"
     if args.reward_scaling:
@@ -230,7 +230,7 @@ if __name__ == "__main__":
         node_dim = 64
         C = 3
         layers = [1, 1, 1]
-        memory_dim = hidden_size
+        memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
         cnn_channels = 64
         cnn_blocks = 2
         minibatch_size = 8
@@ -242,7 +242,7 @@ if __name__ == "__main__":
         node_dim = 128
         C = 7
         layers = [1, 1, 1, 1]
-        memory_dim = hidden_size
+        memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
         cnn_channels = 128
         cnn_blocks = 2
         minibatch_size = 12
@@ -254,7 +254,7 @@ if __name__ == "__main__":
         node_dim = 128
         C = 7
         layers = [1, 1, 1, 1]
-        memory_dim = hidden_size
+        memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
         cnn_channels = 128
         cnn_blocks = 2
         minibatch_size = 16
