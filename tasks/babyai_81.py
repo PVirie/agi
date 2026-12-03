@@ -245,13 +245,13 @@ if __name__ == "__main__":
         memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
         cnn_channels = 128
         cnn_blocks = 2
-        minibatch_size = 12
+        minibatch_size = 16
         rollout_length = 256
     else:
         # large 28GB VRAM
         hidden_size = 256
         embedding_dim = 32
-        node_dim = 128
+        node_dim = 256
         C = 7
         layers = [1, 1, 1, 1]
         memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
