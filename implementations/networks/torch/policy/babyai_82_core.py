@@ -4,7 +4,7 @@ import numpy as np
 
 from implementations.networks.torch.components.base import Categorical_With_Mask, init_weights
 from implementations.networks.torch.components.std_lstm import Sliding_Recurrent_Cell
-from implementations.networks.torch.policy.babyai_lstm import Policy_Core as LSTM_Policy_Core
+from implementations.networks.torch.policy.babyai_rnn_splitmem import Policy_Core as Splitmem_Policy_Core
 from utilities.safe_torch_module import Safe_nn_Module
 
 
@@ -23,7 +23,7 @@ def balanced_weights(event, valid):
     return torch.where(both, weights, torch.ones_like(weights))
 
 
-class Policy_Core(LSTM_Policy_Core):
+class Policy_Core(Splitmem_Policy_Core):
 
     def __init__(self, 
                  int_action_size, ext_action_size,
@@ -49,17 +49,18 @@ class Policy_Core(LSTM_Policy_Core):
                  device=None, 
                  persistence_path=None, first_load_path=None):
         """
-        babyai_lstm's encoder and recurrence, with every action head outside the recurrence (as model 76) and two value
-        streams [extrinsic, intrinsic] for ppo_graph_split.
+        babyai_rnn_splitmem's encoder and split memory, with every action head outside the recurrence (as model 76) and
+        two value streams [extrinsic, intrinsic] for ppo_graph_split.
         Pipeline per step:
-            graph context, instruction, inventory, obs -> encode (see babyai_lstm) -> latent
-            latent, prev ext action, prev internal action (int flag, edge_1, edge_2, write value; plain inputs, no gradient),
+            graph context, instruction, inventory, obs -> encode (see babyai_rnn_splitmem) -> latent
+            latent, prev ext action, prev internal action (int flag, edge_1, edge_2; plain inputs, no gradient),
             prev memory state -> Sliding_Recurrent_Cell -> memory state, hidden
-            hidden -> ext head, int head, edge heads, write head (Beta over [0, 1]^node_dim), value head (2)
+            hidden -> ext head, int head, edge heads, value head (2)
+            memory state -> first node_dim entries of the top layer -> graph write value (split memory, not sampled)
         Training signals:
             log-probs and entropies come in two parts, [..., 0] the ext action and [..., 1] the internal action
-            (int flag + edges + write value), so the extrinsic return trains the ext action and the intrinsic return the
-            internal actions.
+            (int flag + edges), so the extrinsic return trains the ext action and the intrinsic return the internal actions.
+            The write value is a slice of the recurrent state, trained by backpropagation through time.
         Intrinsic predictions (optional, each scores a match in [0, 1], 1 for a perfect prediction):
             from the previous step's latent (last observation), its ext action (last action) and its memory state (current state):
             predict_observation: the next observation, per cell and channel categorical over obs_classes;
@@ -79,11 +80,16 @@ class Policy_Core(LSTM_Policy_Core):
             the reward is still predicted, as it is the reward of the episode's last transition (BabyAI's success reward).
             The previous latent rides in the action and the context so acting can score the prediction without re-encoding;
             it is only allocated when a prediction is enabled.
-        component_flags: {2: edge_1 flags, 3: edge_2 flags, 4: write flags} as make_component_flags; the int flags on which
-                         each internal component is used, others neither count in the log-prob nor the entropy.
-                         None: every component is used on every flag.
+        memory_dim: per-layer recurrent state width (default hidden_size); must be at least node_dim, since the write
+                    value is cut from the top layer's state
+        component_flags: {2: edge_1 flags, 3: edge_2 flags} as make_component_flags; the int flags on which each edge is
+                         used, others neither count in the log-prob nor the entropy. None: every edge is used on every flag.
+                         Other keys (e.g. 4, the write value, which is not sampled here) are ignored.
         obs_classes: per-channel class counts of the raw grid (minigrid object, color, state); larger values are clamped
         """
+        memory_dim = memory_dim if memory_dim is not None else hidden_size
+        if node_dim > memory_dim:
+            raise ValueError(f"node_dim ({node_dim}) must not exceed memory_dim ({memory_dim}): the write value is a slice of the recurrent state")
         nn.Module.__init__(self)
         Safe_nn_Module.__init__(self, name="babyai_82_core", device=device, persistence_path=persistence_path)
         self.device = device
@@ -107,7 +113,7 @@ class Policy_Core(LSTM_Policy_Core):
         self.position_size = 2
         self.content_size = internal_state_size * node_dim + goal_size + inventory_size + width * height * channel
         self.cell = cell
-        self.memory_dim = memory_dim if memory_dim is not None else hidden_size
+        self.memory_dim = memory_dim
         self.memory_size = len(layers) * self.memory_dim
 
         self.predict_observation = predict_observation
@@ -115,9 +121,9 @@ class Policy_Core(LSTM_Policy_Core):
         self.obs_classes = tuple(obs_classes)
         self.latent_size = hidden_size if (predict_observation or predict_reward) else 0
 
-        # [int flag, edge_1, edge_2, write value (node_dim)], contiguous in both the action and the context
-        self.internal_output_size = 1 + self.position_size + node_dim
-        # action: [ext, internal outputs, memory stack, latent]
+        # [int flag, edge_1, edge_2], contiguous in both the action and the context
+        self.internal_output_size = 1 + self.position_size
+        # action: [ext, internal outputs, memory stack, latent]; the first node_dim of the memory's top layer is the graph write value
         self.packed_action_size = 1 + self.internal_output_size + self.memory_size + self.latent_size
         # context: [reward, ext, internal outputs, memory reset, memory stack, latent, content]; all but reward and content are the previous step's
         self.packed_context_size = 1 + 1 + self.internal_output_size + 1 + self.memory_size + self.latent_size + self.content_size
@@ -125,8 +131,7 @@ class Policy_Core(LSTM_Policy_Core):
         self.ext_pos = 1
         self.internal_pos = self.ext_pos + 1
         self.position_pos = self.internal_pos + 1
-        self.write_pos = self.position_pos + self.position_size
-        self.memory_reset_pos = self.write_pos + node_dim
+        self.memory_reset_pos = self.position_pos + self.position_size
         self.memory_pos = self.memory_reset_pos + 1
         self.latent_pos = self.memory_pos + self.memory_size
         self.internal_state_pos = self.latent_pos + self.latent_size
@@ -144,14 +149,13 @@ class Policy_Core(LSTM_Policy_Core):
         component_flags = component_flags if component_flags is not None else {}
         self.register_buffer("uses_edge_1", uses(component_flags.get(2)), persistent=False)
         self.register_buffer("uses_edge_2", uses(component_flags.get(3)), persistent=False)
-        self.register_buffer("uses_write", uses(component_flags.get(4)), persistent=False)
 
-        self._build_encoder(cnn_channels, cnn_blocks, fusion_queries, fusion_layers)
+        self._build_encoder(cnn_channels, cnn_blocks, fusion_queries, fusion_layers, layers)
 
         # the previous actions are plain inputs: their effects go through the environment and the graph memory
         self.recurrence = Sliding_Recurrent_Cell(
-            output_dims=hidden_size * 2,
-            input_dims=hidden_size + ext_action_size + int_action_size + 2 * self.edge_size + node_dim,
+            output_dims=hidden_size,
+            input_dims=hidden_size + ext_action_size + int_action_size + 2 * self.edge_size,
             hidden_dims=self.memory_dim,
             layers=[hidden_size for _ in layers],
             cell=cell,
@@ -159,7 +163,7 @@ class Policy_Core(LSTM_Policy_Core):
 
         def make_head(output_dims):
             return nn.Sequential(
-                nn.Linear(hidden_size * 2, hidden_size),
+                nn.Linear(hidden_size, hidden_size),
                 nn.GELU(),
                 nn.Linear(hidden_size, output_dims)
             )
@@ -168,7 +172,6 @@ class Policy_Core(LSTM_Policy_Core):
         self.head_int = make_head(int_action_size)
         self.head_edge_1 = make_head(self.edge_size)
         self.head_edge_2 = make_head(self.edge_size)
-        self.head_write = make_head(2 * node_dim)  # Beta (alpha, beta) per dim
         self.head_value = make_head(self.value_size)
 
         # built only when enabled so checkpoints saved without them still load (load_state_dict is strict)
@@ -189,9 +192,6 @@ class Policy_Core(LSTM_Policy_Core):
                 nn.GELU(),
                 nn.Linear(hidden_size, 1)
             )
-
-        # keeps the Beta log-prob finite for write values sampled at (float32) 0 or 1
-        self.write_eps = 1e-6
 
         self.normalize_intrinsic = normalize_intrinsic
         self.score_decay = score_decay
@@ -218,7 +218,7 @@ class Policy_Core(LSTM_Policy_Core):
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
 
-        for head in (self.head_ext, self.head_int, self.head_edge_1, self.head_edge_2, self.head_write):
+        for head in (self.head_ext, self.head_int, self.head_edge_1, self.head_edge_2):
             head.apply(init_actor_weights)
 
         def init_value_weights(m):
@@ -238,18 +238,11 @@ class Policy_Core(LSTM_Policy_Core):
         self.score_updates.zero_()
 
 
-    def _write_distribution(self, params):
-        # concentrations >= 1: unimodal, bounded density, and the entropy peaks at the uniform
-        alpha, beta = (1.0 + nn.functional.softplus(params)).chunk(2, dim=-1)
-        return torch.distributions.Beta(alpha, beta)
-
-
     def compute(self, context):
         # context has shape (batch, context_size, self.packed_context_size)
         prev_ext = context[:, :, self.ext_pos].long()  # (batch_size, context_size)
         prev_flag = context[:, :, self.internal_pos].long()  # (batch_size, context_size)
-        prev_position = context[:, :, self.position_pos: self.write_pos].long().clamp(0, self.edge_size - 1)  # (batch_size, context_size, 2)
-        prev_write = context[:, :, self.write_pos: self.memory_reset_pos].float()  # (batch_size, context_size, node_dim)
+        prev_position = context[:, :, self.position_pos: self.memory_reset_pos].long().clamp(0, self.edge_size - 1)  # (batch_size, context_size, 2)
         memory_reset = context[:, :, self.memory_reset_pos] > 0.5  # (batch_size, context_size)
         prev_memory_state = context[:, :, self.memory_pos: self.latent_pos].float()  # (batch_size, context_size, memory_size)
         internal_state = context[:, :, self.internal_state_pos: self.goal_pos]
@@ -266,13 +259,13 @@ class Policy_Core(LSTM_Policy_Core):
             one_hot(prev_flag, num_classes=self.int_action_size).float(),
             one_hot(prev_position[..., 0], num_classes=self.edge_size).float(),
             one_hot(prev_position[..., 1], num_classes=self.edge_size).float(),
-            prev_write,
         ], dim=-1)
-        memory_state, hidden = self.recurrence(recurrent_input, prev_memory_state, memory_reset)  # (batch_size, context_size, memory_size), (batch_size, context_size, hidden_size * 2)
+        # the write value needs no input: it is part of prev_memory_state
+        memory_state, hidden = self.recurrence(recurrent_input, prev_memory_state, memory_reset)  # (batch_size, context_size, memory_size), (batch_size, context_size, hidden_size)
 
         values = self.head_value(hidden)  # (batch_size, context_size, 2)
         return (
-            self.head_ext(hidden), self.head_int(hidden), self.head_edge_1(hidden), self.head_edge_2(hidden), self.head_write(hidden),
+            self.head_ext(hidden), self.head_int(hidden), self.head_edge_1(hidden), self.head_edge_2(hidden),
             values, memory_state, latent
         )
 
@@ -385,19 +378,17 @@ class Policy_Core(LSTM_Policy_Core):
         available_flags, available_actions = self._split_valid_actions(valid_actions)
 
         with torch.no_grad():
-            ext_logits, int_logits, edge_1_logits, edge_2_logits, write_params, _, memory_state, latent = self.compute(context)
+            ext_logits, int_logits, edge_1_logits, edge_2_logits, _, memory_state, latent = self.compute(context)
             ext_action = Categorical_With_Mask(logits=ext_logits, mask=available_actions).sample()
             int_action = Categorical_With_Mask(logits=int_logits, mask=available_flags).sample()
             edge_1 = Categorical_With_Mask(logits=edge_1_logits).sample()
             edge_2 = Categorical_With_Mask(logits=edge_2_logits).sample()
-            write_value = self._write_distribution(write_params).sample().clamp(self.write_eps, 1 - self.write_eps)
 
         action = torch.concat([
             ext_action.unsqueeze(-1).float(),
             int_action.unsqueeze(-1).float(),
             edge_1.unsqueeze(-1).float(),
             edge_2.unsqueeze(-1).float(),
-            write_value,
             memory_state,
             latent[..., :self.latent_size],
         ], dim=-1)
@@ -424,7 +415,7 @@ class Policy_Core(LSTM_Policy_Core):
 
         available_flags, available_actions = self._split_valid_actions(valid_actions)
 
-        ext_logits, int_logits, edge_1_logits, edge_2_logits, write_params, values, memory_state, latent = self.compute(context)
+        ext_logits, int_logits, edge_1_logits, edge_2_logits, values, memory_state, latent = self.compute(context)
 
         # values keep all contexts: the last one is the bootstrap value
         # drop the last context for everything else: it is the observation after the last action
@@ -432,27 +423,21 @@ class Policy_Core(LSTM_Policy_Core):
         probs_int = Categorical_With_Mask(logits=int_logits[:, :-1], mask=available_flags)
         probs_edge_1 = Categorical_With_Mask(logits=edge_1_logits[:, :-1])
         probs_edge_2 = Categorical_With_Mask(logits=edge_2_logits[:, :-1])
-        probs_write = self._write_distribution(write_params[:, :-1])
 
         flag = selected_action[:, :, 1].long()
         uses_edge_1 = self.uses_edge_1[flag]
         uses_edge_2 = self.uses_edge_2[flag]
-        uses_write = self.uses_write[flag]
-        write_value = selected_action[:, :, 2 + self.position_size: 2 + self.position_size + self.node_dim].clamp(self.write_eps, 1 - self.write_eps)
 
         zeros = torch.zeros_like(flag, dtype=values.dtype)
         log_prob_internal = (
             probs_int.log_prob(flag)
             + torch.where(uses_edge_1, probs_edge_1.log_prob(selected_action[:, :, 2]), zeros)
             + torch.where(uses_edge_2, probs_edge_2.log_prob(selected_action[:, :, 3]), zeros)
-            + torch.where(uses_write, probs_write.log_prob(write_value).sum(dim=-1), zeros)
         )
-        # the write value's entropy is averaged over its node_dim dims, so it weighs as one head
         entropy_internal = (
             probs_int.entropy()
             + torch.where(uses_edge_1, probs_edge_1.entropy(), zeros)
             + torch.where(uses_edge_2, probs_edge_2.entropy(), zeros)
-            + torch.where(uses_write, probs_write.entropy().mean(dim=-1), zeros)
         )
 
         log_probs = torch.stack([probs_ext.log_prob(selected_action[:, :, 0]), log_prob_internal], dim=-1)
@@ -469,7 +454,7 @@ class Policy_Core(LSTM_Policy_Core):
 
 
     def unpack_memory(self, packed_action):
-        # (batch, memory_size): every recurrent layer's state, bottom layer first
+        # (batch, memory_size): every recurrent layer's state, bottom layer first; unpack_action cuts the write value from it
         start = 1 + self.internal_output_size
         return packed_action[:, start: start + self.memory_size].astype(float)
 
@@ -480,8 +465,9 @@ class Policy_Core(LSTM_Policy_Core):
 
 
     def pack_context(self, b_reward=None, b_int=None, b_ext=None, b_position=None, b_write=None, b_memory_reset=None, b_memory=None, b_latent=None, b_content=None):
-        # see babyai_lstm.pack_context; b_latent: previous latent (batch, latent_size), see unpack_latent
-        batch_size = next(b.shape[0] for b in (b_reward, b_int, b_ext, b_position, b_write, b_memory_reset, b_memory, b_latent, b_content) if b is not None)
+        # see babyai_rnn_splitmem.pack_context (b_write is ignored: the write value is part of b_memory);
+        # b_latent: previous latent (batch, latent_size), see unpack_latent
+        batch_size = next(b.shape[0] for b in (b_reward, b_int, b_ext, b_position, b_memory_reset, b_memory, b_latent, b_content) if b is not None)
         if b_reward is None:
             b_reward = np.zeros((batch_size,), dtype=float)
         if b_int is None:
@@ -492,8 +478,6 @@ class Policy_Core(LSTM_Policy_Core):
             b_position = np.zeros((batch_size, self.position_size), dtype=float)
         if b_content is None:
             b_content = np.zeros((batch_size, self.content_size), dtype=float)
-        if b_write is None:
-            b_write = np.zeros((batch_size, self.node_dim), dtype=float)
         if b_memory is None:
             b_memory = np.zeros((batch_size, self.memory_size), dtype=float)
             b_memory_reset = np.ones((batch_size,), dtype=bool)
@@ -506,7 +490,6 @@ class Policy_Core(LSTM_Policy_Core):
             np.reshape(b_ext, (batch_size, 1)),
             np.reshape(b_int, (batch_size, 1)),
             np.reshape(b_position, (batch_size, self.position_size)),
-            np.reshape(b_write, (batch_size, self.node_dim)),
             np.reshape(b_memory_reset, (batch_size, 1)),
             np.reshape(b_memory, (batch_size, self.memory_size)),
             np.reshape(b_latent, (batch_size, self.latent_size)),
@@ -518,9 +501,18 @@ if __name__ == "__main__":
     torch.manual_seed(0)
     np.random.seed(0)
 
-    C, B, T, D, F = 3, 4, 5, 12, 6  # node_dim D != embedding_dim (projected)
-    # flag 0 uses no internal component, flag 1 edge_1 only, flag 2 the write value only, the rest all of them
+    C, B, T, D, F = 3, 4, 5, 12, 6  # node_dim D != embedding_dim (projected) and < memory_dim (the write value is a slice of the top layer)
+    # flag 0 and 2 use no edge, flag 1 edge_1 only, the rest both; key 4 (the write value) is ignored, it is not sampled
     component_flags = {2: (1, 3, 4, 5), 3: (3, 4, 5), 4: (2, 3, 4, 5)}
+    try:
+        Policy_Core(
+            int_action_size=F, ext_action_size=8, node_dim=64, internal_state_size=1 + C, goal_size=5, inventory_size=3,
+            width=7, height=7, channel=3, dict_size=32, embedding_dim=8, pad_token_id=0,
+            hidden_size=32, layers=[1], memory_dim=48, cnn_channels=16, cnn_blocks=1, device=torch.device("cpu"),
+        )
+        raise AssertionError("node_dim > memory_dim must be rejected")
+    except ValueError:
+        pass
 
     def make_core(**kwargs):
         torch.manual_seed(0)
@@ -582,14 +574,14 @@ if __name__ == "__main__":
     acted_scores = np.stack(acted_scores, axis=1)  # (B, T + 1, 2)
     valid = torch.tensor(valid)
     assert (valid[..., :F].gather(-1, actions[..., 1:2].long()).all() and valid[..., F:].gather(-1, actions[..., 0:1].long()).all()), "sampled actions must be valid"
-    write_value = actions[..., 4: 4 + D]
-    assert ((write_value > 0) & (write_value < 1)).all() and write_value.unique().numel() > 1, "the write value is sampled in (0, 1)^node_dim"
-    assert core.packed_action_size == 1 + 3 + D + 2 * 48 + 32
+    write_value = core.unpack_action(actions[:, -1].numpy())[3]
+    assert np.allclose(write_value, actions[:, -1, 4 + 48: 4 + 48 + D].numpy()), "the write value is the first node_dim of the top layer"
+    assert core.packed_action_size == 1 + 3 + 2 * 48 + 32
 
     # learning slides through time and reproduces acting: memory, latent and the intrinsic reward
-    ext_logits, int_logits, _, _, _, values, memory_state, latent = core.compute(contexts)
-    assert torch.allclose(memory_state, actions[:, :, 4 + D: 4 + D + 2 * 48], atol=1e-5), "unrolled memory differs from the acted memory"
-    assert torch.allclose(latent, actions[:, :, 4 + D + 2 * 48:], atol=1e-5), "unrolled latent differs from the acted latent"
+    ext_logits, int_logits, _, _, values, memory_state, latent = core.compute(contexts)
+    assert torch.allclose(memory_state, actions[:, :, 4: 4 + 2 * 48], atol=1e-5), "unrolled memory differs from the acted memory"
+    assert torch.allclose(latent, actions[:, :, 4 + 2 * 48:], atol=1e-5), "unrolled latent differs from the acted latent"
     assert values.shape == (B, T + 1, 2)
     with torch.no_grad():
         prev_latent = torch.concat([contexts[:, :1, core.latent_pos: core.internal_state_pos], latent[:, :-1]], dim=1)
@@ -604,7 +596,7 @@ if __name__ == "__main__":
         step = contexts[:, 3:4]
         step_latent = step[:, :, core.latent_pos: core.internal_state_pos]
         zeroed_loss = core._prediction_scores(step, step_latent, step[:, :, core.memory_pos: core.latent_pos])[0]
-        true_loss, true_scores, _ = core._prediction_scores(step, step_latent, actions[:, 2:3, 4 + D: 4 + D + 2 * 48])
+        true_loss, true_scores, _ = core._prediction_scores(step, step_latent, actions[:, 2:3, 4: 4 + 2 * 48])
     assert not torch.isclose(zeroed_loss[0], true_loss[0]).all() and torch.allclose(zeroed_loss[1:], true_loss[1:], atol=1e-5)
     assert torch.allclose(true_scores[:, 0], learned_scores[:, 3], atol=1e-5)
 
@@ -619,27 +611,24 @@ if __name__ == "__main__":
         loss.backward()
         return {name: sum(p.grad.abs().sum().item() for p in head.parameters() if p.grad is not None)
                 for name, head in [("ext", core.head_ext), ("int", core.head_int), ("edge_1", core.head_edge_1),
-                                   ("edge_2", core.head_edge_2), ("write", core.head_write)]}
+                                   ("edge_2", core.head_edge_2)]}
 
     forced = actions[:, :T].clone()
     forced[:, :, 1] = 3  # a flag using every internal component
     grads = head_grads(core.get_log_probability_with_value(contexts, forced, None)[0][..., 0].sum())
-    assert grads["ext"] > 0 and all(grads[k] == 0 for k in ("int", "edge_1", "edge_2", "write")), grads
+    assert grads["ext"] > 0 and all(grads[k] == 0 for k in ("int", "edge_1", "edge_2")), grads
     grads = head_grads(core.get_log_probability_with_value(contexts, forced, None)[0][..., 1].sum())
-    assert grads["ext"] == 0 and all(grads[k] > 0 for k in ("int", "edge_1", "edge_2", "write")), grads
+    assert grads["ext"] == 0 and all(grads[k] > 0 for k in ("int", "edge_1", "edge_2")), grads
 
-    # an internal component counts only on the flags that use it
+    # an edge counts only on the flags that use it
     with torch.no_grad():
-        for flag, used in [(0, ()), (1, (2,)), (2, (4,)), (4, (2, 3, 4))]:
+        for flag, used in [(0, ()), (1, (2,)), (2, ()), (4, (2, 3))]:
             forced = actions[:, :T].clone()
             forced[:, :, 1] = flag
             base = core.get_log_probability_with_value(contexts, forced, None)[0][..., 1]
-            for index in (2, 3, 4):
+            for index in (2, 3):
                 changed = forced.clone()
-                if index < 4:
-                    changed[:, :, index] = (changed[:, :, index] + 1) % C
-                else:
-                    changed[:, :, 4: 4 + D] = 1 - changed[:, :, 4: 4 + D]
+                changed[:, :, index] = (changed[:, :, index] + 1) % C
                 differs = not torch.allclose(core.get_log_probability_with_value(contexts, changed, None)[0][..., 1], base)
                 assert differs == (index in used), f"flag {flag}: component {index} counted={differs}"
 
@@ -651,7 +640,7 @@ if __name__ == "__main__":
         loss.backward()
         optimizer.step()
     with torch.no_grad():
-        _, _, _, _, _, _, memory_state, latent = core.compute(contexts)
+        _, _, _, _, _, memory_state, latent = core.compute(contexts)
         prev_latent = torch.concat([contexts[:, :1, core.latent_pos: core.internal_state_pos], latent[:, :-1]], dim=1)
         prev_memory = torch.concat([contexts[:, :1, core.memory_pos: core.latent_pos], memory_state[:, :-1]], dim=1)
         trained_scores = core._prediction_scores(contexts, prev_latent, prev_memory)[1]
@@ -692,7 +681,7 @@ if __name__ == "__main__":
     obs_only = make_core(predict_observation=True, normalize_intrinsic=False)
     reward_only = make_core(predict_reward=True)
     none = make_core()
-    assert none.latent_size == 0 and none.packed_action_size == 1 + 3 + D + 2 * 48
+    assert none.latent_size == 0 and none.packed_action_size == 1 + 3 + 2 * 48
     context = obs_only.pack_context(b_reward=np.random.rand(B), b_memory=np.zeros((B, obs_only.memory_size)), b_content=random_content())
     reward, scores = obs_only.get_intrinsic_reward(context[:, None])
     assert ((reward > 0) & (reward <= 1)).all() and np.allclose(reward, scores[..., 0]) and (scores[..., 1] == 0).all()

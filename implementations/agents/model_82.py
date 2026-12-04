@@ -9,14 +9,16 @@ from implementations.agents.model_81 import INT_FLAG_OPS
 
 
 # policy component index (edge_1 = 2, edge_2 = 3, write = 4) -> int-action flags on which it is used;
-# pass as babyai_82_core's component_flags. The ext action is independent of the flag (key 1 is unused)
+# pass as babyai_82_core's component_flags. The ext action is independent of the flag (key 1 is unused),
+# and the write value is a slice of the policy's memory, not a sampled action (key 4 is unused)
 COMPONENT_FLAGS = make_component_flags(INT_FLAG_OPS, INT_FLAG_OPS.keys())
 
 
 class Model(model_81.Model):
     """
     model_81 with a dual reward stream [extrinsic, intrinsic] for ppo_graph_split:
-    the ext action learns from the extrinsic return, the internal actions (int flag, edges, write value) from the intrinsic return.
+    the ext action learns from the extrinsic return, the internal actions (int flag, edges) from the intrinsic return;
+    the write value is a slice of the policy's recurrent state (see babyai_82_core), trained by backpropagation through time.
     The intrinsic reward of a step is the policy's prediction reward (get_intrinsic_reward, see babyai_82_core:
     next observation and/or step reward scores, whitened per prediction by default) plus the env's intrinsic reward when has_intrinsic_reward.
     """

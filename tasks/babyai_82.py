@@ -214,7 +214,7 @@ if __name__ == "__main__":
     torch.use_deterministic_algorithms(True)
 
     # the predictors change the checkpoint layout, so each prediction setting gets its own experiment
-    experiment_path = f"{APP_ROOT}/experiments/babyai_82_size_{args.scale}_cell_{args.cell}"
+    experiment_path = f"{APP_ROOT}/experiments/babyai_82_size_{args.scale}_cell_{args.cell}_b"
     if args.st_train:
         experiment_path += "_stmean"
     if not predict_observation:
@@ -256,10 +256,10 @@ if __name__ == "__main__":
     if args.scale == "small":
         hidden_size = 128
         embedding_dim = 32
-        node_dim = 32
+        node_dim = 64
         C = 3
         layers = [1, 1, 1]
-        memory_dim = hidden_size
+        memory_dim = node_dim
         cnn_channels = 64
         cnn_blocks = 2
         minibatch_size = 8
@@ -267,10 +267,10 @@ if __name__ == "__main__":
     elif args.scale == "medium":
         hidden_size = 256
         embedding_dim = 32
-        node_dim = 32
+        node_dim = 128
         C = 7
         layers = [1, 1, 1, 1]
-        memory_dim = hidden_size
+        memory_dim = node_dim
         cnn_channels = 128
         cnn_blocks = 2
         minibatch_size = 12
@@ -278,10 +278,10 @@ if __name__ == "__main__":
     else:
         hidden_size = 256
         embedding_dim = 32
-        node_dim = 32
+        node_dim = 256
         C = 7
         layers = [1, 1, 1, 1]
-        memory_dim = hidden_size
+        memory_dim = node_dim
         cnn_channels = 128
         cnn_blocks = 2
         minibatch_size = 24
@@ -300,7 +300,7 @@ if __name__ == "__main__":
         memory_dim=memory_dim,
         cnn_channels=cnn_channels, cnn_blocks=cnn_blocks,
         cell=args.cell,
-        # edges and write values count only on the memory ops that use them
+        # edges count only on the memory ops that use them
         component_flags=model_82.COMPONENT_FLAGS,
         predict_observation=predict_observation,
         predict_reward=predict_reward,
@@ -329,7 +329,7 @@ if __name__ == "__main__":
         num_nodes=4096,
         max_edges_per_node=C,
         node_dim=node_dim,
-        # node values are the policy's sampled write values in [0, 1]^node_dim
+        # node values are the policy's write values: the first node_dim entries of its top recurrent layer's state
         start_node_value=0.0,
         empty_value=0.0,
     )
