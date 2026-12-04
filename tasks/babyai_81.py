@@ -179,13 +179,13 @@ if __name__ == "__main__":
     logging.info(f"The experiment will be run for {hours} hours, {minutes} minutes, and {seconds} seconds.")
 
     # For reproducibility (https://docs.pytorch.org/docs/stable/notes/randomness.html)
-    seed = 20261111
+    seed = 20261204
     random.seed(seed)
     torch.manual_seed(seed)
     np.random.seed(seed)
     torch.use_deterministic_algorithms(True)
 
-    experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_h"
+    experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_i"
     if args.st_train:
         experiment_path += "_stmean"
     if args.reward_scaling:
@@ -239,13 +239,13 @@ if __name__ == "__main__":
         # 21GB VRAM
         hidden_size = 256
         embedding_dim = 32
-        node_dim = 128
+        node_dim = 192
         C = 7
         layers = [1, 1, 1, 1]
         memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
         cnn_channels = 128
         cnn_blocks = 2
-        minibatch_size = 16
+        minibatch_size = 12
         rollout_length = 256
     else:
         # large 28GB VRAM
