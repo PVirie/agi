@@ -158,6 +158,9 @@ def parse_single_file(sup, file_path, aggregate_steps, N):
                 except ValueError:
                     # logging.warning(f"Non-numeric value '{value}' for metric '{metric_name}' and game '{game_id}' in row: {row}")
                     continue
+                except Exception as e:
+                    logging.warning(f"Error processing value '{value}' for metric '{metric_name}' and game '{game_id}' in row: {row}: {e}")
+                    continue
 
                 stats[game_id][metric_name].append(x)
                 while len(stats[game_id][metric_name]) > N:
