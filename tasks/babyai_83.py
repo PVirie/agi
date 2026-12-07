@@ -26,8 +26,8 @@ from utilities.episode_recorder import Episode_Recorder, CUMSUM, prefixed_header
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-from implementations.agents import model_83
-from implementations.networks.torch.policy.babyai_rnn_splitmem import Policy_Core
+from implementations.agents import model_81, model_82
+from implementations.networks.torch.policy.babyai_83_core import Policy_Core
 from implementations.learning_algorithms.torch.ppo_graph import PPO
 from implementations.collectors.states import State_Sequence as Collector
 from implementations.memories.graph_memory import NP_Graph_Memory as Graph_Memory
@@ -211,7 +211,7 @@ if __name__ == "__main__":
         # extrinsic only: single-stream ppo_graph with a single value head (policy value_size=1)
         has_intrinsic_reward=False,
         mission_translator=shorten_mission,
-        scale_reward_by_sub_goals=args.reward_scaling,
+        scale_reward_by_sub_goals=False,
     )
 
     mission_size = env.mission_max_len
@@ -269,6 +269,8 @@ if __name__ == "__main__":
         memory_dim=memory_dim,
         cnn_channels=cnn_channels, cnn_blocks=cnn_blocks,
         cell=args.cell,
+        # edges count in the log-prob and entropy only on the flags that use them
+        component_flags=model_82.COMPONENT_FLAGS,
         device=device, persistence_path=parameters_path
     ).to(device)
     ppo_learner = PPO(
