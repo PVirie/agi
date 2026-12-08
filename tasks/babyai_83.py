@@ -183,7 +183,7 @@ if __name__ == "__main__":
     np.random.seed(seed)
     torch.use_deterministic_algorithms(True)
 
-    experiment_path = f"{APP_ROOT}/experiments/babyai_83_size_{args.scale}_cell_{args.cell}_i"
+    experiment_path = f"{APP_ROOT}/experiments/babyai_83_size_{args.scale}_cell_{args.cell}"
     if args.st_train:
         experiment_path += "_stmean"
 
