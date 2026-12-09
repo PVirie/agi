@@ -26,6 +26,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
                  cnn_channels=128, cnn_blocks=2,
                  value_size=1,
                  cell="lstm",
+                 reinmax=False,
                  fusion_queries=4, fusion_layers=1,
                  device=None, 
                  persistence_path=None, first_load_path=None):
@@ -48,6 +49,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         It must be at least node_dim, since the write value is cut from the top layer's state.
         With memory_dim == node_dim the write value is the whole top layer's state (no private memory).
         fusion_queries, fusion_layers: learned queries and cross-attention layers of the fusion read
+        reinmax: straight-through the internal heads with the ReinMax surrogate instead of the softmax (see Straight_Through_Recurrent_Cell)
         """
         memory_dim = memory_dim if memory_dim is not None else hidden_size
         if node_dim > memory_dim:
@@ -116,6 +118,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
                 (Sample_Type.CATEGORICAL, self.edge_size),
             ],
             cell=cell,
+            reinmax=reinmax,
         )
 
         self.head_ext = nn.Sequential(

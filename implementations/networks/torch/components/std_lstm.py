@@ -269,6 +269,8 @@ class Straight_Through_Recurrent_Cell(nn.Module):
     Where the recurrence slides on (t > 0, no reset) its gradient is straight-through the step t - 1 expected output
     (taken + E - E.detach(); E = the masked softmax or the Beta mean), so losses on later steps backpropagate,
     evaluated at the taken output, into the heads; where it restarts the feedback is a constant.
+    reinmax: categorical heads use the ReinMax surrogate (Liu et al. 2023, temperature 1) of the taken one-hot as E instead
+    of the softmax; it needs only the taken output and the current logits, so it holds for outputs replayed from a rollout.
 
     forward(x (batch, time, input_dims), prev_outputs (batch, time, output_size), prev_state (batch, time, state_dims),
             reset (batch, time) bool or None, masks list (num_heads) of (batch, time or fewer, size) bool or None, sample)
@@ -277,8 +279,9 @@ class Straight_Through_Recurrent_Cell(nn.Module):
     output_size is the heads' output slots concatenated in order; masks apply to categorical heads only.
     """
 
-    def __init__(self, output_dims, input_dims, hidden_dims, layers, heads, cell="lstm"):
+    def __init__(self, output_dims, input_dims, hidden_dims, layers, heads, cell="lstm", reinmax=False):
         super().__init__()
+        self.reinmax = reinmax
         for sample_type, _ in heads:
             if not isinstance(sample_type, Sample_Type):
                 raise ValueError(f"head sample type must be a Sample_Type, got {sample_type!r}")
@@ -350,6 +353,23 @@ class Straight_Through_Recurrent_Cell(nn.Module):
         return torch.concat(parts, dim=-1)
 
 
+    def _reinmax_expected(self, distributions, taken):
+        # E with each categorical head's softmax replaced by the ReinMax surrogate of its taken one-hot D:
+        # pi1 = softmax at value (D + pi0) / 2 but with pi0's logits gradient; E = 2 pi1 - pi0 / 2
+        parts = []
+        offset = 0
+        for d, (sample_type, size) in zip(distributions, self.head_specs):
+            if sample_type == Sample_Type.CATEGORICAL:
+                pi0 = d.probs
+                pi1 = (taken[..., offset:offset + size] + pi0) / 2
+                pi1 = torch.softmax((torch.log(pi1) - d.logits).detach() + d.logits, dim=-1)
+                parts.append(2 * pi1 - 0.5 * pi0)
+            else:
+                parts.append(d.mean)
+            offset += size
+        return torch.concat(parts, dim=-1)
+
+
     def forward(self, x, prev_outputs, prev_state, reset=None, masks=None, sample=False):
         masks = masks if masks is not None else [None] * self.num_heads
         prev_feedback = self._feedback(prev_outputs)
@@ -362,6 +382,8 @@ class Straight_Through_Recurrent_Cell(nn.Module):
             if t > 0:
                 restart = reset[:, t, None] if reset is not None else torch.zeros_like(feedback[:, :1], dtype=torch.bool)
                 state = torch.where(restart, prev_state[:, t], state)
+                if self.reinmax:
+                    expected = self._reinmax_expected(distributions, feedback)
                 # E - E.detach() is exactly 0 in the forward pass, so the input stays the taken output bit for bit
                 feedback = torch.where(restart, feedback, feedback + (expected - expected.detach()))
 

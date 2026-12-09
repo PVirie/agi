@@ -161,6 +161,7 @@ if __name__ == "__main__":
     parser.add_argument("--ent-coef",               "-ent", type=float, default=0.01, help="PPO entropy coefficient. Default is 0.01.")
     parser.add_argument("--int-ent-coef",           "-ient", type=float, default=0.01, help="Entropy coefficient of the internal heads (the policy's aux loss). Default is 0.01.")
     parser.add_argument("--reward-scaling",         "-rs",   action="store_true", help="Scale reward by the number of sub goals. Default is disabled.")
+    parser.add_argument("--reinmax",                "-reinmax", action="store_true", help="Straight-through the internal heads with ReinMax instead of the softmax. Default is disabled.")
     args = parser.parse_args()
 
 
@@ -190,6 +191,8 @@ if __name__ == "__main__":
         experiment_path += "_stmean"
     if args.reward_scaling:
         experiment_path += "_rs"
+    if args.reinmax:
+        experiment_path += "_reinmax"
 
     if args.reset:
         # clear the experiment path
@@ -273,6 +276,7 @@ if __name__ == "__main__":
         memory_dim=memory_dim,
         cnn_channels=cnn_channels, cnn_blocks=cnn_blocks,
         cell=args.cell,
+        reinmax=args.reinmax,
         device=device, persistence_path=parameters_path
     ).to(device)
     ppo_learner = PPO(
