@@ -14,7 +14,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 APP_ROOT = os.getenv("APP_ROOT", "/app")
 
 from utilities import format_float
-from utilities.word_problem.environments import Word_Problem_Environment, TOKEN_PAD
+from utilities.word_problem.environments import Word_Problem_Environment, Identity_Word_Environment, TOKEN_PAD
 from utilities.episode_recorder import Episode_Recorder, CUMSUM, prefixed_headers
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -32,7 +32,8 @@ DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss", "aux_loss"]
 
 # per-env episode statistics, in the order run() fills stat_row;
 # env_steps receives each episode's length (non-idle steps) and is summed so the count continues across resumed runs;
-# accuracy is the fraction of correctly tagged steps, success whether the whole word is (the paper's metric)
+# accuracy is the fraction of correct graded steps, success whether all are (the papers' metric);
+# for the identity task only the final answer is graded, so both are its correctness
 STAT_COLUMNS = [("env_steps", CUMSUM), "return", "length", "accuracy", "success", "excess_degree", "graph_nodes"]
 DIAGNOSTIC_COLUMNS = [("env_steps", CUMSUM)] + DIAGNOSTIC_KEYS
 
@@ -148,7 +149,10 @@ if __name__ == "__main__":
     parser.add_argument("--reset",                  "-r",   action="store_true")
     parser.add_argument("--hours",                  "-hr",  type=float, default=0.05, help="Number of hours to train the agent. Fractional hours allowed.")
     parser.add_argument("--scale",                  "-s",   type=str, default="medium", choices=["small", "medium", "large"], help="The scale of the neural network. Default is 'medium'.")
-    parser.add_argument("--group",                  "-g",   type=str, default="A5", help="Group of the word problem, upstream naming: A5, A4_x_Z5, Z60, S5, ... Default is 'A5'.")
+    parser.add_argument("--task",                   "-t",   type=str, default="identity", choices=["identity", "tagging"],
+                        help="identity: PaTH's A5 task, a word over (1 2 3), (1 2 4), (1 2 5) and inverses answered once, at its end, by whether it is the identity; "
+                             "tagging: Merrill et al.'s task, the prefix product at every step. Default is 'identity'.")
+    parser.add_argument("--group",                  "-g",   type=str, default="A5", help="Group of the tagging task, upstream naming: A5, A4_x_Z5, Z60, S5, ... The identity task is A5 only. Default is 'A5'.")
     parser.add_argument("--length",                 "-k",   type=int, default=10, help="Word length k; training mixes length-2 and length-k words. Default is 10.")
     parser.add_argument("--st-train",               "-stt",   action="store_true", help="Use spatio-temporal training for the agent. Default is False.")
     parser.add_argument("--silent",                 "-silent", action="store_true", help="Disable reward logging for cleaner output.")
@@ -169,6 +173,8 @@ if __name__ == "__main__":
 
     if args.length < 2:
         parser.error("--length must be at least 2")
+    if args.task == "identity" and args.group != "A5":
+        parser.error("the identity task is PaTH's A5 task; --group applies to the tagging task only")
 
     max_running_time = int(args.hours * 3600.0)  # in seconds
     hours = max_running_time // 3600
@@ -183,7 +189,7 @@ if __name__ == "__main__":
     np.random.seed(seed)
     torch.use_deterministic_algorithms(True)
 
-    experiment_path = f"{APP_ROOT}/experiments/word_81_{args.group}_k_{args.length}_size_{args.scale}_cell_{args.cell}_a"
+    experiment_path = f"{APP_ROOT}/experiments/word_81_{args.task}_{args.group}_k_{args.length}_size_{args.scale}_cell_{args.cell}"
     if args.st_train:
         experiment_path += "_stmean"
     if args.reinmax:
@@ -201,12 +207,20 @@ if __name__ == "__main__":
     # randomly assign length 2 to args.length
     lengths = list(range(2, args.length + 1))
     batch_size = 512
-    env = Word_Problem_Environment(
-        batch_size=batch_size,
-        group=args.group,
-        lengths=lengths,
-        seed=seed,
-    )
+    if args.task == "identity":
+        # balanced: half the words of each length are the identity
+        env = Identity_Word_Environment(
+            batch_size=batch_size,
+            lengths=lengths,
+            seed=seed,
+        )
+    else:
+        env = Word_Problem_Environment(
+            batch_size=batch_size,
+            group=args.group,
+            lengths=lengths,
+            seed=seed,
+        )
 
     stat_recorder = Episode_Recorder(f"{experiment_path}/statistics", headers=prefixed_headers([args.group] * batch_size, STAT_COLUMNS))
     diagnostic_recorder = Episode_Recorder(f"{experiment_path}/diagnostics", headers=DIAGNOSTIC_COLUMNS)
@@ -237,7 +251,7 @@ if __name__ == "__main__":
     parameters_path = f"{experiment_path}/parameters"
     os.makedirs(parameters_path, exist_ok=True)
     policy_core = Policy_Core(
-        int_action_size=len(model_81.INT_FLAG_OPS), ext_action_size=env.num_elements + 1,  # last ext slot = idle (no env step)
+        int_action_size=len(model_81.INT_FLAG_OPS), ext_action_size=env.num_actions + 1,  # last ext slot = idle (no env step)
         node_dim=node_dim,
         internal_state_size=1 + C,
         num_tokens=env.num_tokens, pad_token_id=TOKEN_PAD,
