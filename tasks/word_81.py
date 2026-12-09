@@ -197,7 +197,9 @@ if __name__ == "__main__":
     os.makedirs(experiment_path, exist_ok=True)
 
     # as upstream's runs (launch.slurm passes --strict_len) and Merrill et al. (fn. 10): length-2 words plus length-k words
-    lengths = [2, args.length]
+    # lengths = [2, args.length]
+    # randomly assign length 2 to args.length
+    lengths = list(range(2, args.length + 1))
     batch_size = 512
     env = Word_Problem_Environment(
         batch_size=batch_size,
@@ -214,21 +216,21 @@ if __name__ == "__main__":
         node_dim = 64
         C = 3
         layers = [1, 1]
-        minibatch_size = 32
+        minibatch_size = 128
         rollout_length = 64
     elif args.scale == "medium":
         hidden_size = 256
-        node_dim = 128
+        node_dim = 256
         C = 3
         layers = [1, 1, 1]
-        minibatch_size = 32
+        minibatch_size = 256
         rollout_length = 64
     else:
         hidden_size = 256
         node_dim = 256
         C = 7
         layers = [1, 1, 1, 1]
-        minibatch_size = 32
+        minibatch_size = 512
         rollout_length = 64
     memory_dim = node_dim  # the write value is the whole top layer, as in babyai_81
 
@@ -241,6 +243,7 @@ if __name__ == "__main__":
         num_tokens=env.num_tokens, pad_token_id=TOKEN_PAD,
         hidden_size=hidden_size, layers=layers,
         memory_dim=memory_dim,
+        nhead=4, encoder_layers=2,
         cell=args.cell,
         reinmax=args.reinmax,
         device=device, persistence_path=parameters_path
