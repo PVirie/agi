@@ -47,7 +47,11 @@ def install(*argv, f=None):
             package_version = match.group(3)
         else:
             package_name = package
-        spec = importlib.util.find_spec(package_name)
+        try:
+            spec = importlib.util.find_spec(package_name)
+        except (ImportError, ValueError):
+            # not a module name (e.g. an archive URL); the caller guards it with its own import check
+            spec = None
         # matched is only when the package is already installed with the satisfying version
         matched = False
         if spec is not None:
