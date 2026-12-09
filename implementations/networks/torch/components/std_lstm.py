@@ -266,10 +266,9 @@ class Straight_Through_Recurrent_Cell(nn.Module):
                     (params: 2 * size); output size slots, fed back as is
     Each head's previous output is fed back with its forward value always the output that was actually taken (supplied by
     the caller, e.g. replayed from a rollout), so acting and learning see identical inputs.
-    Where the recurrence slides on (t > 0, no reset) its gradient is straight-through a step t - 1 surrogate
-    (taken + S - S.detach(); S = the ReinMax surrogate of the taken one-hot for categorical heads, the Beta mean for
-    continuous ones), so losses on later steps backpropagate, evaluated at the taken output, into the heads; where it
-    restarts the feedback is a constant.
+    Where the recurrence slides on (t > 0, no reset) its gradient is straight-through the step t - 1 expected output
+    (taken + E - E.detach(); E = the masked softmax or the Beta mean), so losses on later steps backpropagate,
+    evaluated at the taken output, into the heads; where it restarts the feedback is a constant.
 
     forward(x (batch, time, input_dims), prev_outputs (batch, time, output_size), prev_state (batch, time, state_dims),
             reset (batch, time) bool or None, masks list (num_heads) of (batch, time or fewer, size) bool or None, sample)
@@ -351,43 +350,28 @@ class Straight_Through_Recurrent_Cell(nn.Module):
         return torch.concat(parts, dim=-1)
 
 
-    def _surrogate(self, distributions, feedback):
-        # second-order (ReinMax, Liu et al. 2023) surrogate of the taken one-hot D for categorical heads; needs only D
-        # and the current logits, so it holds for outputs replayed from a rollout
-        parts = []
-        offset = 0
-        for d, (sample_type, size) in zip(distributions, self.head_specs):
-            taken = feedback[..., offset:offset + size]
-            offset += size
-            if sample_type == Sample_Type.CATEGORICAL:
-                pi0 = d.probs
-                pi1 = (taken + pi0) / 2
-                pi1 = torch.softmax((torch.log(pi1) - d.logits).detach() + d.logits, dim=-1)
-                parts.append(2 * pi1 - 0.5 * pi0)
-            else:
-                parts.append(d.mean)
-        return torch.concat(parts, dim=-1)
-
-
     def forward(self, x, prev_outputs, prev_state, reset=None, masks=None, sample=False):
         masks = masks if masks is not None else [None] * self.num_heads
         prev_feedback = self._feedback(prev_outputs)
 
         step_params, states, outputs, samples = [], [], [], []
         state = prev_state[:, 0]
-        distributions = None
+        expected = None
         for t in range(x.size(1)):
             feedback = prev_feedback[:, t]
             if t > 0:
                 restart = reset[:, t, None] if reset is not None else torch.zeros_like(feedback[:, :1], dtype=torch.bool)
                 state = torch.where(restart, prev_state[:, t], state)
-                surrogate = self._surrogate(distributions, feedback)
-                # S - S.detach() is exactly 0 in the forward pass, so the input stays the taken output bit for bit
-                feedback = torch.where(restart, feedback, feedback + (surrogate - surrogate.detach()))
+                # E - E.detach() is exactly 0 in the forward pass, so the input stays the taken output bit for bit
+                feedback = torch.where(restart, feedback, feedback + (expected - expected.detach()))
 
             output, state = self.recurrence.step(torch.concat([x[:, t], feedback], dim=-1), state)
             params = [head(output) for head in self.heads]
             distributions = [self.distribution(h, p, _step_mask(m, t)) for h, (p, m) in enumerate(zip(params, masks))]
+            expected = torch.concat([
+                d.probs if sample_type == Sample_Type.CATEGORICAL else d.mean
+                for d, (sample_type, _) in zip(distributions, self.head_specs)
+            ], dim=-1)
 
             if sample:
                 samples.append(torch.concat([
