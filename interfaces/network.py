@@ -16,6 +16,21 @@ class Actor_Network(abc.ABC):
         pass
 
 
+class Fact_Cached_Actor_Network(abc.ABC):
+
+    @abc.abstractmethod
+    def get_action_with_cache(self, context, valid_actions, fact_cache, fact_cache_valid):
+        """
+        get_action that reuses per-fact encodings of the latest step's fact window instead of recomputing them.
+        Cached encodings must not depend on the fact's position in the window (add positions after the lookup).
+        fact_cache: (batch, window, ...) encodings stored in the fact memory, or None before anything was cached
+        fact_cache_valid: (batch, window) bool, True where fact_cache holds an up-to-date encoding
+        Returns (packed_action, fact_encodings): fact_encodings (batch, window, ...) of the latest step's window
+        is stored back as given (numpy or torch), or None to skip caching.
+        """
+        pass
+
+
 class Value_Network(abc.ABC):
 
     @abc.abstractmethod

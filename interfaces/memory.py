@@ -59,3 +59,41 @@ class Graph_Memory:
 
     def reset_timestamp(self):
         pass
+
+
+class Fact_Memory_Operation_Type(Flag):
+    IDLE = 0
+    DONE = auto()
+    BACK = auto()
+    FORWARD = auto()
+    RESET = auto()
+    WRITE = auto()  # the env produced a new fact this step; composes with the head ops
+
+
+class Fact_Memory:
+
+    def read(self):
+        """returns (facts (B, W, fact_dim), valid (B, W) bool, ages (B, W) int) of the window ending at the head"""
+        pass
+
+    def execute(self, operations, write_value, cause_time):
+        pass
+
+    def reset(self, batch_indices):
+        pass
+
+    def get_cause_times(self):
+        """returns (B, 1): the earliest stamp the head has read to produce the current step's action"""
+        pass
+
+    def reset_timestamp(self):
+        pass
+
+    def read_cache(self):
+        pass
+
+    def write_cache(self, values, mask=None):
+        pass
+
+    def clear_cache(self):
+        pass
