@@ -27,8 +27,8 @@ from implementations.memories.graph_memory import NP_Graph_Memory as Graph_Memor
 
 torch.autograd.set_detect_anomaly(False)
 
-# logged every 2 rollouts, see PPO.last_stats; entropy covers the ext and internal heads
-DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss"]
+# logged every 2 rollouts, see PPO.last_stats; entropy = int_entropy (internal heads) + ext_entropy (ext head)
+DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss", "int_entropy", "ext_entropy"]
 
 # per-env episode statistics, in the order run() fills stat_row;
 # env_steps receives each episode's length (non-idle steps) and is summed so the count continues across resumed runs;

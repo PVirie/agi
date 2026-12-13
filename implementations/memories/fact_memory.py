@@ -152,6 +152,25 @@ class NP_Fact_Memory(Fact_Memory):
         return np.ones(len(b), dtype=bool)
 
 
+    def peek(self, operations):
+        """
+        operations: list of head ops (IDLE / BACK / FORWARD / DONE), each applied to every row
+        returns, per op, read() of the window that op would show if executed now (without a write); the state is unchanged
+        """
+        rows = np.arange(self.num_batches)
+        head, looking_back = self.head.copy(), self.looking_back.copy()
+        windows = []
+        for op in operations:
+            if op & ~HEAD_OPS or len([f for f in (OP.BACK, OP.FORWARD, OP.DONE) if op & f]) > 1:
+                raise ValueError(f"peek takes a single head op, got {op!r}")
+            for flag, op_fn in ((OP.BACK, self.back), (OP.FORWARD, self.forward), (OP.DONE, self.done)):
+                if op & flag:
+                    op_fn(rows)
+            windows.append(self.read())
+            self.head[:], self.looking_back[:] = head, looking_back
+        return windows
+
+
     def execute(self, operations, write_value, cause_time):
         """
         operations: list (B) of Fact_Memory_Operation_Type; at most one of BACK / FORWARD / DONE per row,
@@ -334,6 +353,23 @@ if __name__ == "__main__":
     assert_equal("forward by a block", m.read()[0][0, :, 0], [4, 5, 6])
     m2.execute([OP.BACK], fact(0), cause_time=10)
     assert_equal("overlapping jump", m2.read()[0][0, :, 0], [6, 7, 8])
+
+    print("TEST 5c: peek shows each head op's window without changing the state")
+    import copy
+    m = NP_Fact_Memory(num_batches=2, capacity=16, window_size=3, fact_dim=1)
+    for t in range(8):
+        m.execute([OP.WRITE] * 2, fact(t + 1, t + 1), cause_time=t)
+    m.execute([OP.BACK, OP.IDLE], fact(0, 0), cause_time=8)
+    ops = [OP.IDLE, OP.BACK, OP.FORWARD, OP.DONE]
+    before = copy.deepcopy(m)
+    windows = m.peek(ops)
+    for name in ("head", "looking_back", "earliest", "count"):
+        assert_equal(f"peek keeps {name}", getattr(m, name), getattr(before, name))
+    for op, window in zip(ops, windows):
+        executed = copy.deepcopy(before)
+        executed.execute([op, op], fact(0, 0), cause_time=9)
+        for part, expected in zip(window, executed.read()):
+            assert_equal(f"peek {op!r} == execute", part, expected)
 
     print("TEST 6: invalid op combinations raise")
     for bad in (OP.BACK | OP.FORWARD, OP.DONE | OP.BACK):

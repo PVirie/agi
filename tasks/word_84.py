@@ -13,33 +13,29 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 APP_ROOT = os.getenv("APP_ROOT", "/app")
 
-from utilities.package_install import install
-
-install("minigrid")
-install("gymnasium[other]")
-
 from utilities import format_float
-from utilities.minigrid.environments import Multi_Environment, BonusType
-from utilities.minigrid.babyai_language import shorten_mission
-from utilities.tokenizer import Text_Tokenizer
+from utilities.word_problem.environments import Word_Problem_Environment, Identity_Word_Environment, TOKEN_PAD
 from utilities.episode_recorder import Episode_Recorder, CUMSUM, prefixed_headers
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-from implementations.agents import model_81, model_82
-from implementations.networks.torch.policy.babyai_83_core import Policy_Core
+from implementations.agents import model_84
+from implementations.networks.torch.policy.word_84_core import Policy_Core
 from implementations.learning_algorithms.torch.ppo_graph import PPO
 from implementations.collectors.states import State_Sequence as Collector
-from implementations.memories.graph_memory import NP_Graph_Memory as Graph_Memory
+from implementations.memories.fact_memory import NP_Fact_Memory as Fact_Memory
 
 torch.autograd.set_detect_anomaly(False)
 
-# logged every 2 rollouts, see PPO.last_stats
-DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss"]
+# logged every 2 rollouts, see PPO.last_stats; entropy = int_entropy (int head) + ext_entropy (ext head, counted on DONE)
+DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss", "int_entropy", "ext_entropy"]
 
 # per-env episode statistics, in the order run() fills stat_row;
-# env_steps receives each episode's length and is summed so the count continues across resumed runs
-STAT_COLUMNS = [("env_steps", CUMSUM), "return", "length", "success", "excess_degree", "graph_nodes"]
+# env_steps receives each episode's length (non-idle steps) and is summed so the count continues across resumed runs;
+# accuracy is the fraction of correct graded steps, success whether all are (the papers' metric);
+# for the identity task only the final answer is graded, so both are its correctness;
+# agent_steps: the agent's decisions in the episode (env steps + look-back / idle steps)
+STAT_COLUMNS = [("env_steps", CUMSUM), "return", "length", "accuracy", "success", "agent_steps"]
 DIAGNOSTIC_COLUMNS = [("env_steps", CUMSUM)] + DIAGNOSTIC_KEYS
 
 async def run(env, agent, rollout_length=16, verbose=False, env_seed=None):
@@ -52,8 +48,9 @@ async def run(env, agent, rollout_length=16, verbose=False, env_seed=None):
     last_reset = [False for _ in observations]
 
     total_returns = [0 for _ in observations]
-    # per mission sub-goal count: [successful, total] finished episodes, pooled over envs since the last log
-    sub_goal_outcomes = {}
+    agent_steps = [0 for _ in observations]
+    # per word length: [fully correct, total] finished episodes, pooled over envs since the last log
+    length_outcomes = {}
     session_return_update_alpha = 0.9
     start_time = time.perf_counter()
     steps = 0
@@ -73,6 +70,7 @@ async def run(env, agent, rollout_length=16, verbose=False, env_seed=None):
             force_train=steps % rollout_length == 0 or should_stop,
         )
         actions = [int(a[0].item()) if a is not None else None for a in actions]
+        agent_steps = [n + 1 for n in agent_steps]
 
         observations, rewards, terminations, truncations, infos = env.step(actions)
 
@@ -84,28 +82,28 @@ async def run(env, agent, rollout_length=16, verbose=False, env_seed=None):
         stat_row = []
         for i in range(len(observations)):
             if terminations[i] or truncations[i]:
-                total_score = infos[i]["episode"]["r"]
-                outcome = sub_goal_outcomes.setdefault(infos[i]["episode"]["m"], [0, 0])
-                outcome[0] += int(infos[i]["episode"]["s"])
+                episode = infos[i]["episode"]
+                outcome = length_outcomes.setdefault(episode["l"], [0, 0])
+                outcome[0] += int(episode["s"])
                 outcome[1] += 1
                 total_returns[i] = (
                     session_return_update_alpha * total_returns[i]
-                    + (1 - session_return_update_alpha) * total_score
+                    + (1 - session_return_update_alpha) * episode["r"]
                 )
                 stat_row.extend([
-                    infos[i]["episode"]["e"],
-                    infos[i]["episode"]["r"], 
-                    infos[i]["episode"]["l"], 
-                    infos[i]["episode"]["s"],
-                    metrics[0][i],
-                    metrics[1][i],
+                    episode["l"],
+                    episode["r"],
+                    episode["l"],
+                    episode["acc"],
+                    episode["s"],
+                    agent_steps[i],
                 ])
+                agent_steps[i] = 0
             else:
                 stat_row.extend([None] * len(STAT_COLUMNS))
         stat_recorder.record(stat_row)
 
         steps += 1
-        # log extrinsic rewards only
         if any([r[0] != 0 for r in rewards]) and verbose:
             logging.info(f"{steps}| Rewards: {', '.join([format_float(r[0]) for r in rewards])}")
 
@@ -114,9 +112,9 @@ async def run(env, agent, rollout_length=16, verbose=False, env_seed=None):
 
         if steps % (rollout_length * 2) == 0 or should_stop:
             logging.info(f"{steps}| Returns: {', '.join([format_float(s) for s in total_returns])}")
-            if sub_goal_outcomes:
-                logging.info(f"{steps}| Success by sub-goals: " + ", ".join(f"{k}: {s}/{n}" for k, (s, n) in sorted(sub_goal_outcomes.items())))
-                sub_goal_outcomes = {}
+            if length_outcomes:
+                logging.info(f"{steps}| Success by word length: " + ", ".join(f"{k}: {s}/{n}" for k, (s, n) in sorted(length_outcomes.items())))
+                length_outcomes = {}
             logging.info(f"{steps}| Selected actions: {actions}")
 
             diagnostics = ppo_learner.last_stats
@@ -126,10 +124,9 @@ async def run(env, agent, rollout_length=16, verbose=False, env_seed=None):
             last_diagnostic_env_steps = env.total_env_steps()
             diagnostic_recorder.write()
 
-            # save 
+            # save
             policy_core.save()
             ppo_learner.save()
-            tokenizer.save(f"{experiment_path}/parameters")
 
         if steps % (rollout_length * 10) == 0:
             # compute estimated time left
@@ -158,7 +155,12 @@ if __name__ == "__main__":
     parser.add_argument("--st-train",               "-stt",   action="store_true", help="Use spatio-temporal training for the agent. Default is False.")
     parser.add_argument("--silent",                 "-silent", action="store_true", help="Disable reward logging for cleaner output.")
     parser.add_argument("--cell",                   "-cell", type=str, default="gru", choices=["lstm", "gru", "residual"], help="Recurrent cell of the policy memory. Default is 'gru'.")
-    parser.add_argument("--ent-coef",               "-ent", type=float, default=0.01, help="PPO entropy coefficient. Default is 0.01.")
+    parser.add_argument("--task",                   "-t",   type=str, default="tagging", choices=["identity", "tagging"],
+                        help="tagging: Merrill et al.'s task, the prefix product at every step (a reward per step, suits RL); "
+                             "identity: PaTH's A5 task, a word over (1 2 3), (1 2 4), (1 2 5) and inverses answered once, at its end, by whether it is the identity. Default is 'tagging'.")
+    parser.add_argument("--group",                  "-g",   type=str, default="A5", help="Group of the tagging task, upstream naming: A5, A4_x_Z5, Z60, S5, ... The identity task is A5 only. Default is 'A5'.")
+    parser.add_argument("--length",                 "-k",   type=int, default=10, help="Longest word length k; training mixes lengths 2..k. Default is 10.")
+    parser.add_argument("--window-size",            "-w",   type=int, default=4, help="Facts the policy sees at once (1..length); shorter than a word, reading it all needs look-backs. Default is 4.")
     args = parser.parse_args()
 
 
@@ -170,6 +172,13 @@ if __name__ == "__main__":
         if value != default:
             logging.info(f"  --{arg}: {value} (default: {default})")
 
+    if args.length < 2:
+        parser.error("--length must be at least 2")
+    if args.task == "identity" and args.group != "A5":
+        parser.error("the identity task is PaTH's A5 task; --group applies to the tagging task only")
+    if not 1 <= args.window_size <= args.length:
+        parser.error(f"--window-size must be in [1, --length ({args.length})]")
+
     max_running_time = int(args.hours * 3600.0)  # in seconds
     hours = max_running_time // 3600
     minutes = (max_running_time % 3600) // 60
@@ -177,13 +186,13 @@ if __name__ == "__main__":
     logging.info(f"The experiment will be run for {hours} hours, {minutes} minutes, and {seconds} seconds.")
 
     # For reproducibility (https://docs.pytorch.org/docs/stable/notes/randomness.html)
-    seed = 20261206
+    seed = 20261213
     random.seed(seed)
     torch.manual_seed(seed)
     np.random.seed(seed)
     torch.use_deterministic_algorithms(True)
 
-    experiment_path = f"{APP_ROOT}/experiments/babyai_83_size_{args.scale}_cell_{args.cell}"
+    experiment_path = f"{APP_ROOT}/experiments/word_84_{args.task}_{args.group}_k_{args.length}_w_{args.window_size}_size_{args.scale}_cell_{args.cell}_a"
     if args.st_train:
         experiment_path += "_stmean"
 
@@ -194,111 +203,81 @@ if __name__ == "__main__":
         exit()
     os.makedirs(experiment_path, exist_ok=True)
 
-    vocab_size = 256
-    tokenizer = Text_Tokenizer(max_vocab_size=vocab_size)
-    tokenizer.load(f"{experiment_path}/parameters")
+    lengths = list(range(2, args.length + 1))
+    batch_size = 512
+    if args.task == "identity":
+        # balanced: half the words of each length are the identity
+        env = Identity_Word_Environment(
+            batch_size=batch_size,
+            lengths=lengths,
+            seed=seed,
+        )
+    else:
+        env = Word_Problem_Environment(
+            batch_size=batch_size,
+            group=args.group,
+            lengths=lengths,
+            seed=seed,
+        )
 
-    game_ids = ["BabyAI-MiniBossLevel-v0"] * 512
-    # game_ids = ["BabyAI-UnblockPickup-v0"] * 128 + ["BabyAI-SynthLoc-v0"] * 128 + ["BabyAI-GoToSeqS5R2-v0"] * 128 + ["BabyAI-SynthSeq-v0"] * 128
-    # compact missions: longest possible BossLevel mission is 27 tokens, total vocab ~58 words
-    env = Multi_Environment(
-        game_ids=game_ids,
-        tokenizer=tokenizer,
-        mission_max_len=32,
-        full_mdp=False,
-        include_inventory=False,
-        bonus_type=BonusType.NONE,
-        # extrinsic only: single-stream ppo_graph with a single value head (policy value_size=1)
-        has_intrinsic_reward=False,
-        mission_translator=shorten_mission,
-        scale_reward_by_sub_goals=False,
-    )
-
-    mission_size = env.mission_max_len
-    inventory_size = 3 # inventory include 1 slot for current direction and 2 slots for items
-    
-    stat_recorder = Episode_Recorder(f"{experiment_path}/statistics", headers=prefixed_headers(game_ids, STAT_COLUMNS))
+    stat_recorder = Episode_Recorder(f"{experiment_path}/statistics", headers=prefixed_headers([args.group] * batch_size, STAT_COLUMNS))
     diagnostic_recorder = Episode_Recorder(f"{experiment_path}/diagnostics", headers=DIAGNOSTIC_COLUMNS)
-    
+
     if args.scale == "small":
         hidden_size = 128
-        embedding_dim = 32
         node_dim = 64
-        C = 3
-        layers = [1, 1, 1]
-        memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
-        cnn_channels = 64
-        cnn_blocks = 2
-        minibatch_size = 8
-        rollout_length = 84
+        layers = [1, 1]
+        minibatch_size = 128
+        rollout_length = 64
     elif args.scale == "medium":
-        # 21GB VRAM
         hidden_size = 256
-        embedding_dim = 32
-        node_dim = 192
-        C = 7
-        layers = [1, 1, 1, 1]
-        memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
-        cnn_channels = 128
-        cnn_blocks = 2
-        minibatch_size = 12
-        rollout_length = 256
-    else:
-        # large 28GB VRAM
-        hidden_size = 256
-        embedding_dim = 32
         node_dim = 256
-        C = 7
+        layers = [1, 1, 1]
+        minibatch_size = 256
+        rollout_length = 64
+    else:
+        hidden_size = 256
+        node_dim = 256
         layers = [1, 1, 1, 1]
-        memory_dim = node_dim  # the write value is the whole top layer, as in 280f276
-        cnn_channels = 128
-        cnn_blocks = 2
-        minibatch_size = 16
-        rollout_length = 256
+        minibatch_size = 512
+        rollout_length = 64
+    # an episode is one word and the memory resets with it, so a word always fits
+    fact_capacity = args.length
 
     parameters_path = f"{experiment_path}/parameters"
     os.makedirs(parameters_path, exist_ok=True)
     policy_core = Policy_Core(
-        int_action_size=len(model_81.INT_FLAG_OPS), ext_action_size=7 + 1,  # last ext slot = idle (no env step)
+        int_action_size=len(model_84.INT_FLAG_OPS), ext_action_size=env.num_actions,
+        num_tokens=env.num_tokens, pad_token_id=TOKEN_PAD,
+        window_size=args.window_size, max_age=fact_capacity,
         node_dim=node_dim,
-        internal_state_size=1 + C,
-        goal_size=mission_size, inventory_size=inventory_size,
-        width=7, height=7, channel=3,
-        dict_size=vocab_size, embedding_dim=embedding_dim, pad_token_id=0,
-        hidden_size=hidden_size, layers=layers, 
-        memory_dim=memory_dim,
-        cnn_channels=cnn_channels, cnn_blocks=cnn_blocks,
+        hidden_size=hidden_size, layers=layers,
+        nhead=4, encoder_layers=2,
         cell=args.cell,
-        # edges count in the log-prob and entropy only on the flags that use them
-        component_flags=model_82.COMPONENT_FLAGS,
+        # the ext action is executed, and trained by RL, only on DONE; the int head learns straight-through
+        component_flags=model_84.COMPONENT_FLAGS,
         device=device, persistence_path=parameters_path
     ).to(device)
     ppo_learner = PPO(
-        # RL trains the joint (ext + internal) action; the write value learns by backpropagation through the policy's recurrence
+        # RL trains the ext action; ent_coef covers the int and ext heads' entropy; everything else is ppo_graph's default
         policy_model=policy_core,
         device=device, persistence_path=parameters_path,
-        lr=1e-4, minibatch_size=minibatch_size,
-        gamma=0.99,
-        gae_lambda=0.95,
-        ent_coef=args.ent_coef,
+        minibatch_size=minibatch_size,
         use_graph=args.st_train,
     )
-    memory = Graph_Memory(
-        num_batches=len(game_ids),
-        num_nodes=4096,
-        max_edges_per_node=C,
-        node_dim=node_dim,
-        # node values are the policy's write values: the first node_dim entries of its top recurrent layer's state
-        start_node_value=0.0,
-        empty_value=0.0,
+    memory = Fact_Memory(
+        num_batches=batch_size,
+        capacity=fact_capacity,
+        window_size=args.window_size,
+        fact_dim=2,  # [token, ext action that led to it]
     )
-    agent = model_81.Model(
+    agent = model_84.Model(
         policy_model=policy_core,
         trainer=ppo_learner,
         context_collector=Collector(max_history=0),
         action_collector=Collector(max_history=0),
         valid_action_collector=Collector(max_history=0),
-        graph_memory=memory,
+        fact_memory=memory,
         has_intrinsic_reward=env.has_intrinsic_reward
     )
 

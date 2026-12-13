@@ -209,41 +209,6 @@ def make_recurrent_stack(cell, **kwargs):
     return RECURRENT_CLASSES[cell](**kwargs)
 
 
-class Sliding_Recurrent_Cell(nn.Module):
-    """
-    A Recurrent_Stack slid through time over caller-supplied states, with no output heads:
-        (x_t, state_{t-1}) -> (state_t, output_t)
-    At t = 0 and wherever reset is set the step starts from prev_state[:, t] (e.g. replayed from a rollout, or zeros
-    at an episode start); elsewhere it carries its own state from step t - 1, so gradients flow back through time.
-
-    forward(x (batch, time, input_dims), prev_state (batch, time, state_dims), reset (batch, time) bool or None)
-        -> (state (batch, time, state_dims), output (batch, time, output_dims))
-    """
-
-    def __init__(self, output_dims, input_dims, hidden_dims, layers, cell="lstm"):
-        super().__init__()
-        self.recurrence = make_recurrent_stack(
-            cell, output_dims=output_dims, input_dims=input_dims, hidden_dims=hidden_dims, layers=layers
-        )
-        self.state_dims = self.recurrence.state_dims
-
-
-    def reset_parameters(self):
-        self.recurrence.reset_parameters()
-
-
-    def forward(self, x, prev_state, reset=None):
-        states, outputs = [], []
-        state = prev_state[:, 0]
-        for t in range(x.size(1)):
-            if t > 0 and reset is not None:
-                state = torch.where(reset[:, t, None], prev_state[:, t], state)
-            output, state = self.recurrence.step(x[:, t], state)
-            states.append(state)
-            outputs.append(output)
-        return torch.stack(states, dim=1), torch.stack(outputs, dim=1)
-
-
 def _step_mask(mask, t):
     # masks may cover fewer steps than the input (learning passes none for the bootstrap step)
     if mask is None or t >= mask.size(1):
@@ -272,11 +237,18 @@ class Straight_Through_Recurrent_Cell(nn.Module):
     reinmax: categorical heads use the ReinMax surrogate (Liu et al. 2023, temperature 1) of the taken one-hot as E instead
     of the softmax; it needs only the taken output and the current logits, so it holds for outputs replayed from a rollout.
 
-    forward(x (batch, time, input_dims), prev_outputs (batch, time, output_size), prev_state (batch, time, state_dims),
-            reset (batch, time) bool or None, masks list (num_heads) of (batch, time or fewer, size) bool or None, sample)
+    forward(x (batch, time, x_dims), prev_outputs (batch, time, output_size), prev_state (batch, time, state_dims),
+            reset (batch, time) bool or None, masks list (num_heads) of (batch, time or fewer, size) bool or None, sample,
+            input_fn)
         -> (params list (num_heads) of (batch, time, param_size), state (batch, time, state_dims), output (batch, time, output_dims),
             samples (batch, time, output_size) if sample else None)
     output_size is the heads' output slots concatenated in order; masks apply to categorical heads only.
+    input_fn: optional callable (t, state (batch, state_dims), feedback (batch, sum of head sizes)) -> (batch, fn_dims)
+              appended to x[:, t], for inputs that depend on the state the step starts from (state_{t-1}, or
+              prev_state[:, t] where the recurrence restarts) and on the previous outputs as the recurrence reads them
+              (feedback: one-hot / value per head, carrying the straight-through gradient where the recurrence slides on),
+              e.g. to straight-through the effect of a previous output on what the step reads; gradients flow through it
+              back in time. input_dims = x_dims + fn_dims.
     """
 
     def __init__(self, output_dims, input_dims, hidden_dims, layers, heads, cell="lstm", reinmax=False):
@@ -370,7 +342,7 @@ class Straight_Through_Recurrent_Cell(nn.Module):
         return torch.concat(parts, dim=-1)
 
 
-    def forward(self, x, prev_outputs, prev_state, reset=None, masks=None, sample=False):
+    def forward(self, x, prev_outputs, prev_state, reset=None, masks=None, sample=False, input_fn=None):
         masks = masks if masks is not None else [None] * self.num_heads
         prev_feedback = self._feedback(prev_outputs)
 
@@ -387,7 +359,8 @@ class Straight_Through_Recurrent_Cell(nn.Module):
                 # E - E.detach() is exactly 0 in the forward pass, so the input stays the taken output bit for bit
                 feedback = torch.where(restart, feedback, feedback + (expected - expected.detach()))
 
-            output, state = self.recurrence.step(torch.concat([x[:, t], feedback], dim=-1), state)
+            step_input = x[:, t] if input_fn is None else torch.concat([x[:, t], input_fn(t, state, feedback)], dim=-1)
+            output, state = self.recurrence.step(torch.concat([step_input, feedback], dim=-1), state)
             params = [head(output) for head in self.heads]
             distributions = [self.distribution(h, p, _step_mask(m, t)) for h, (p, m) in enumerate(zip(params, masks))]
             expected = torch.concat([

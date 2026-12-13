@@ -19,8 +19,31 @@ INT_FLAG_OPS = {
 EXTERNAL_FLAGS = (3,)
 
 # policy component index (ext = 1) -> int-action flags on which it is used; the policy core must zero the ext
-# log-prob and entropy on the other flags (same convention as babyai_82_core's component_flags)
+# log-prob and entropy on the other flags (see word_84_core's component_flags)
 COMPONENT_FLAGS = {1: EXTERNAL_FLAGS}
+
+
+def window_content(window):
+    # window: (facts (B, W, fact_dim), valid (B, W), ages (B, W)) -> (B, W * (fact_dim + 2))
+    facts, valid, ages = window
+    return np.concatenate([facts.reshape(facts.shape[0], -1), valid.astype(np.float32), ages.astype(np.float32)], axis=-1)
+
+
+def execute_and_read(fact_memory, operations, write_value, cause_time, taken_flags, restarted):
+    """
+    Executes the step's fact memory ops and returns (success, content), content (B, len(INT_FLAG_OPS) * window size):
+    one candidate window per int flag, in flag order, the window the previous int action would have shown had it been
+    that flag. The taken flag's slot holds the window actually shown; the others are its head move alone (no env step,
+    so no new fact). Rows that restart (taken_flags is meaningless there) hold the actual window in every slot.
+    The policy reads the taken slot; the others let learning straight-through the head move (see word_84_core).
+    """
+    candidates = [window_content(w) for w in fact_memory.peek([INT_FLAG_OPS[f] for f in range(len(INT_FLAG_OPS))])]
+    success = fact_memory.execute(operations=operations, write_value=write_value, cause_time=cause_time)
+    actual = window_content(fact_memory.read())
+    taken = np.asarray(taken_flags)
+    for f, candidate in enumerate(candidates):
+        candidate[(taken == f) | restarted] = actual[(taken == f) | restarted]
+    return success, np.concatenate(candidates, axis=-1)
 
 
 class Model(Agent):
@@ -31,7 +54,7 @@ class Model(Agent):
     the int action moves the window head (IDLE / BACK / FORWARD / DONE) to read facts beyond the window.
     The ext action is executed only together with DONE (there is no idle ext slot: every DONE acts), so the step that
     acts still carries the cause span of everything read during its look-back.
-    The policy sees b_content = [window facts (W * fact_dim), window valid mask (W), window fact ages (W)].
+    The policy sees b_content = one window per int flag (see execute_and_read), each [facts (W * fact_dim), valid (W), ages (W)].
     If the policy implements Fact_Cached_Actor_Network, its per-fact encodings are cached in the fact memory.
     """
     
@@ -139,22 +162,18 @@ class Model(Agent):
 
         # update memory
         write_content = np.concatenate([content, prev_action], axis=-1)
-        mem_op_results = self.fact_memory.execute(
+        mem_op_results, context = execute_and_read(
+            self.fact_memory,
             operations=memory_action,
             write_value=write_content, # write value
             cause_time=len(self.rewards) - 2, # the pending op comes from the action chosen one step back
+            taken_flags=int_action,
+            restarted=memory_reset | np.asarray(last_resets, dtype=bool),
         )
         self.last_cause_times.append(self.fact_memory.get_cause_times())
 
         # update extrinsic reward by mem_op_results (0 for True, -0.001 for False)
         reward[:, 0] += np.array([0 if res else -0.001 for res in mem_op_results])
-
-        facts, facts_valid, facts_age = self.fact_memory.read()
-        context = np.concatenate([
-            facts.reshape(batch_size, -1),
-            facts_valid.astype(np.float32),
-            facts_age.astype(np.float32),
-        ], axis=-1)
 
         # replace the reward and content
         self.obs.update_last(

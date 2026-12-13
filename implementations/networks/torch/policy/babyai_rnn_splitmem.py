@@ -354,7 +354,10 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         internal_entropy = self.recurrent_cell.entropy(
             [p[:, :-1, :] for p in internal_params], [available_flags, None, None]
         )
-        return probs_ext.log_prob(selected_action[:, :, 0]), probs_ext.entropy() + internal_entropy, values
+        ext_entropy = probs_ext.entropy()
+        # logged separately by the learner (ppo_graph reads last_entropy_parts); uniform internal heads give the sum of ln(head sizes)
+        self.last_entropy_parts = {"int_entropy": internal_entropy.detach(), "ext_entropy": ext_entropy.detach()}
+        return probs_ext.log_prob(selected_action[:, :, 0]), ext_entropy + internal_entropy, values
 
 
     def unpack_action(self, packed_action):
@@ -509,6 +512,7 @@ if __name__ == "__main__":
         ext_entropy = Categorical_With_Mask(logits=ext_params[:, :-1], mask=core._split_valid_actions(valid[:, :T])[1]).entropy()
         internal_entropy = core.recurrent_cell.entropy([p[:, :-1] for p in internal_params], [flags, None, None])
         assert torch.allclose(entropy, ext_entropy + internal_entropy, atol=1e-5), "entropy must be ext + internal"
+        assert torch.allclose(core.last_entropy_parts["int_entropy"], internal_entropy, atol=1e-5), "int_entropy must be logged as is"
     assert torch.equal(core.get_log_probability_with_value(contexts, actions[:, :T], valid[:, :T])[0], log_probs)
 
     # a loss on step 1's ext log-prob reaches the internal heads only straight-through step 0's sampled output

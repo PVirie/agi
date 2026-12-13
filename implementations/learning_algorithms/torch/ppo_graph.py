@@ -258,6 +258,9 @@ class PPO(RL_Learner, Safe_nn_Module):
                     loss = loss + aux_loss * self.aux_coef
 
                 stat_sums["entropy"] += entropy_loss.detach()
+                # optional breakdown of the entropy (e.g. int head vs ext head), set by the policy's last evaluation
+                for name, part in getattr(self.policy_model, "last_entropy_parts", {}).items():
+                    stat_sums[name] = stat_sums.get(name, 0.0) + masked_mean(part, mb_masks)
                 stat_sums["approx_kl"] += approx_kl
                 stat_sums["pg_loss"] += pg_loss.detach()
                 stat_sums["v_loss"] += v_loss.detach()

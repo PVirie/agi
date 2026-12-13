@@ -76,6 +76,10 @@ class Fact_Memory:
         """returns (facts (B, W, fact_dim), valid (B, W) bool, ages (B, W) int) of the window ending at the head"""
         pass
 
+    def peek(self, operations):
+        """returns, per head op, read() of the window it would show if executed now; the state is unchanged"""
+        pass
+
     def execute(self, operations, write_value, cause_time):
         pass
 
