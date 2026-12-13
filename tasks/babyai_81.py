@@ -160,8 +160,8 @@ if __name__ == "__main__":
     parser.add_argument("--cell",                   "-cell", type=str, default="gru", choices=["lstm", "gru", "residual"], help="Recurrent cell of the policy memory. Default is 'gru'.")
     parser.add_argument("--ent-coef",               "-ent", type=float, default=0.01, help="PPO entropy coefficient. Default is 0.01.")
     parser.add_argument("--int-ent-coef",           "-ient", type=float, default=0.01, help="Entropy coefficient of the internal heads (the policy's aux loss). Default is 0.01.")
-    parser.add_argument("--reward-scaling",         "-rs",   action="store_true", help="Scale reward by the number of sub goals. Default is disabled.")
     parser.add_argument("--reinmax",                "-reinmax", action="store_true", help="Straight-through the internal heads with ReinMax instead of the softmax. Default is disabled.")
+    parser.add_argument("--clip-coef",              "-clip", type=float, default=0.2, choices=[0.2, 0.4], help="PPO clip coefficient: 0.2 (default) or 0.4 (high).")
     args = parser.parse_args()
 
 
@@ -189,10 +189,10 @@ if __name__ == "__main__":
     experiment_path = f"{APP_ROOT}/experiments/babyai_81_size_{args.scale}_cell_{args.cell}_i"
     if args.st_train:
         experiment_path += "_stmean"
-    if args.reward_scaling:
-        experiment_path += "_rs"
     if args.reinmax:
         experiment_path += "_reinmax"
+    if args.clip_coef != 0.2:
+        experiment_path += "_clip_high"
 
     if args.reset:
         # clear the experiment path
@@ -218,7 +218,6 @@ if __name__ == "__main__":
         # extrinsic only: single-stream ppo_graph with a single value head (policy value_size=1)
         has_intrinsic_reward=False,
         mission_translator=shorten_mission,
-        scale_reward_by_sub_goals=args.reward_scaling,
     )
 
     mission_size = env.mission_max_len
@@ -289,6 +288,7 @@ if __name__ == "__main__":
         ent_coef=args.ent_coef,
         # the policy's aux loss is the internal heads' negative entropy (logged as aux_loss)
         aux_coef=args.int_ent_coef,
+        clip_coef=args.clip_coef,
         use_graph=args.st_train,
     )
     memory = Graph_Memory(

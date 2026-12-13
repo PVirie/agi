@@ -24,6 +24,7 @@ class PPO(RL_Learner, Safe_nn_Module):
                  gamma=0.99,
                  gae_lambda=None,
                  ent_coef=0.01,
+                 clip_coef=0.2,
                  use_graph=False,
                  aux_coef=None):
         """
@@ -42,7 +43,7 @@ class PPO(RL_Learner, Safe_nn_Module):
         self.lr = lr
         self.gamma = 0.99 if gamma is None else gamma
         self.gae_lambda = 0.95 if gae_lambda is None else gae_lambda
-        self.clip_coef = 0.2
+        self.clip_coef = clip_coef
         self.norm_adv = True
         self.clip_vloss = True
         self.ent_coef = ent_coef
