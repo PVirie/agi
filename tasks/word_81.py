@@ -27,8 +27,8 @@ from implementations.memories.graph_memory import NP_Graph_Memory as Graph_Memor
 
 torch.autograd.set_detect_anomaly(False)
 
-# logged every 2 rollouts, see PPO.last_stats; aux_loss is only present when the learner has aux_coef set
-DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss", "aux_loss"]
+# logged every 2 rollouts, see PPO.last_stats; entropy covers the ext and internal heads
+DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss"]
 
 # per-env episode statistics, in the order run() fills stat_row;
 # env_steps receives each episode's length (non-idle steps) and is summed so the count continues across resumed runs;
@@ -157,8 +157,7 @@ if __name__ == "__main__":
     parser.add_argument("--st-train",               "-stt",   action="store_true", help="Use spatio-temporal training for the agent. Default is False.")
     parser.add_argument("--silent",                 "-silent", action="store_true", help="Disable reward logging for cleaner output.")
     parser.add_argument("--cell",                   "-cell", type=str, default="gru", choices=["lstm", "gru", "residual"], help="Recurrent cell of the policy memory. Default is 'gru'.")
-    parser.add_argument("--ent-coef",               "-ent", type=float, default=0.01, help="PPO entropy coefficient. Default is 0.01.")
-    parser.add_argument("--int-ent-coef",           "-ient", type=float, default=0.01, help="Entropy coefficient of the internal heads (the policy's aux loss). Default is 0.01.")
+    parser.add_argument("--ent-coef",               "-ent", type=float, default=0.01, help="PPO entropy coefficient, of the ext and internal heads. Default is 0.01.")
     parser.add_argument("--reinmax",                "-reinmax", action="store_true", help="Straight-through the internal heads with ReinMax instead of the softmax. Default is disabled.")
     args = parser.parse_args()
 
@@ -270,8 +269,6 @@ if __name__ == "__main__":
         gamma=0.99,
         gae_lambda=0.95,
         ent_coef=args.ent_coef,
-        # the policy's aux loss is the internal heads' negative entropy (logged as aux_loss)
-        aux_coef=args.int_ent_coef,
         use_graph=args.st_train,
     )
     memory = Graph_Memory(

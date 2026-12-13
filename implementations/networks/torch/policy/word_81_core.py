@@ -33,7 +33,7 @@ class Policy_Core(Splitmem_Policy_Core):
                 -> Straight_Through_Recurrent_Cell -> internal output (int flag, edge_1, edge_2), memory state, hidden
             hidden -> ext head, value head
             memory state -> first node_dim entries of the top layer -> graph write value
-        Training signals are babyai_rnn_splitmem's (ext head by RL, internal heads straight-through + entropy aux loss).
+        Training signals are babyai_rnn_splitmem's (ext head by RL, internal heads straight-through, entropy over both).
         num_tokens: observation vocabulary, pad included (Word_Problem_Environment.num_tokens)
         nhead, encoder_layers: the encoder transformer's (no dropout)
         content: [graph nodes (internal_state_size * node_dim), token (1)]
@@ -161,7 +161,7 @@ if __name__ == "__main__":
     assert values.shape == (B, T + 1)
 
     log_probs, entropy, values, aux = core.get_log_prob_with_value_aux(contexts, actions[:, :T], valid[:, :T])
-    assert log_probs.shape == (B, T) and torch.isfinite(log_probs).all() and (aux < 0).all()
+    assert log_probs.shape == (B, T) and torch.isfinite(log_probs).all() and aux is None
 
     # a later step's loss trains the embedding, the encoder and the internal heads
     core.zero_grad()

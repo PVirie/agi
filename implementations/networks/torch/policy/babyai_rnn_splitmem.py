@@ -40,9 +40,9 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
             hidden -> ext head, value head
             memory state -> first node_dim entries of the top layer -> graph write value (split memory, not sampled)
         Training signals:
-            ext head: RL; log-prob and entropy are the ext action's only
-            internal heads: backpropagation only, straight-through the sampled one-hot fed into later steps,
-            plus their entropy as the aux loss (get_log_prob_with_value_aux, weighted by the learner's aux_coef)
+            ext head: RL; the log-prob is the ext action's only
+            internal heads: backpropagation only, straight-through the sampled one-hot fed into later steps
+            entropy: ext + internal heads, so the learner's ent_coef keeps both from collapsing; there is no aux loss
             write value: a slice of the recurrent state, trained by backpropagation through time
         memory_dim: per-layer recurrent state width (default hidden_size), scaled independently of the hidden units
         (cf. BabyAI 1.1's 2048-d memory); the memory stack rides in every context and action, so it costs len(layers) * memory_dim floats per step.
@@ -325,19 +325,18 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
     
 
     def get_log_prob_with_value_aux(self, context, selected_action, valid_actions=None):
-        log_probs, entropy, values, internal_entropy = self._evaluate(context, selected_action, valid_actions)
-        # aux loss (batch, context_size): minimizing it maximizes the internal heads' entropy, keeping their softmax from collapsing
-        return log_probs, entropy, values, -internal_entropy
+        # no aux loss: the internal heads' entropy is part of the entropy
+        return (*self._evaluate(context, selected_action, valid_actions), None)
 
 
     def get_log_probability_with_value(self, context, selected_action, valid_actions=None):
-        return self._evaluate(context, selected_action, valid_actions)[:3]
+        return self._evaluate(context, selected_action, valid_actions)
 
 
     def _evaluate(self, context, selected_action, valid_actions=None):
         # now context has shape (batch, context_size + 1, self.packed_context_size)
-        # returns the ext action's log-prob and entropy (batch, context_size), values (batch, context_size + 1),
-        # and the internal heads' entropy summed over heads (batch, context_size).
+        # returns the ext action's log-prob (batch, context_size), the entropy of the ext and internal heads
+        # (batch, context_size), and values (batch, context_size + 1).
         # the internal heads have no log-prob: they are trained by the gradient of these terms (and the value loss)
         # flowing back straight-through the sampled internal outputs that the recurrence feeds into later steps
 
@@ -355,7 +354,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         internal_entropy = self.recurrent_cell.entropy(
             [p[:, :-1, :] for p in internal_params], [available_flags, None, None]
         )
-        return probs_ext.log_prob(selected_action[:, :, 0]), probs_ext.entropy(), values, internal_entropy
+        return probs_ext.log_prob(selected_action[:, :, 0]), probs_ext.entropy() + internal_entropy, values
 
 
     def unpack_action(self, packed_action):
@@ -500,11 +499,16 @@ if __name__ == "__main__":
                 assert torch.allclose(head[:, t], step_head[:, 0], atol=1e-5), f"unrolled logits differ from acting at step {t}"
     assert values.shape == (B, T + 1)
 
-    # RL sees the ext action only; the internal heads' entropy is the aux loss
+    # RL sees the ext action only; the entropy covers the ext and internal heads; there is no aux loss
     log_probs, entropy, values, aux = core.get_log_prob_with_value_aux(contexts, actions[:, :T], valid[:, :T])
-    assert log_probs.shape == (B, T) and entropy.shape == (B, T) and aux.shape == (B, T)
+    assert log_probs.shape == (B, T) and entropy.shape == (B, T) and aux is None
     assert torch.isfinite(log_probs).all(), "acted ext actions must have finite log-probs"
-    assert torch.isfinite(aux).all() and (aux < 0).all(), "aux must be the negative internal entropy"
+    with torch.no_grad():
+        flags = core._split_valid_actions(valid[:, :T])[0]
+        ext_params, internal_params = core.compute(contexts, flags)[:2]
+        ext_entropy = Categorical_With_Mask(logits=ext_params[:, :-1], mask=core._split_valid_actions(valid[:, :T])[1]).entropy()
+        internal_entropy = core.recurrent_cell.entropy([p[:, :-1] for p in internal_params], [flags, None, None])
+        assert torch.allclose(entropy, ext_entropy + internal_entropy, atol=1e-5), "entropy must be ext + internal"
     assert torch.equal(core.get_log_probability_with_value(contexts, actions[:, :T], valid[:, :T])[0], log_probs)
 
     # a loss on step 1's ext log-prob reaches the internal heads only straight-through step 0's sampled output
