@@ -34,8 +34,9 @@ from implementations.memories.graph_memory import NP_Graph_Memory as Graph_Memor
 
 torch.autograd.set_detect_anomaly(False)
 
-# logged every 2 rollouts, see PPO.last_stats; entropy = int_entropy (internal heads) + ext_entropy (ext head)
-DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss", "int_entropy", "ext_entropy"]
+# logged every 2 rollouts, see PPO.last_stats; entropy = int_entropy (internal heads) + ext_entropy (ext head), ext_entropy only with --deterministic;
+# int_choice_entropy: spread of the int flags taken over the rollout (0: the same flag everywhere)
+DIAGNOSTIC_KEYS = ["entropy", "approx_kl", "pg_loss", "v_loss", "int_entropy", "ext_entropy", "int_choice_entropy"]
 
 # per-env episode statistics, in the order run() fills stat_row;
 # env_steps receives each episode's length and is summed so the count continues across resumed runs
@@ -160,6 +161,7 @@ if __name__ == "__main__":
     parser.add_argument("--cell",                   "-cell", type=str, default="gru", choices=["lstm", "gru", "residual"], help="Recurrent cell of the policy memory. Default is 'gru'.")
     parser.add_argument("--ent-coef",               "-ent", type=float, default=0.01, help="PPO entropy coefficient, of the ext and internal heads. Default is 0.01.")
     parser.add_argument("--reinmax",                "-reinmax", action="store_true", help="Straight-through the internal heads with ReinMax instead of the softmax. Default is disabled.")
+    parser.add_argument("--deterministic",          "-det", action="store_true", help="Internal heads act deterministically (their argmax) instead of sampling; their entropy is then not regularized. Default is disabled.")
     parser.add_argument("--clip-coef",              "-clip", type=float, default=0.2, choices=[0.2, 0.4], help="PPO clip coefficient: 0.2 (default) or 0.4 (high).")
     args = parser.parse_args()
 
@@ -190,6 +192,8 @@ if __name__ == "__main__":
         experiment_path += "_stmean"
     if args.reinmax:
         experiment_path += "_reinmax"
+    if args.deterministic:
+        experiment_path += "_deterministic"
     if args.clip_coef != 0.2:
         experiment_path += "_clip_high"
 
@@ -275,6 +279,7 @@ if __name__ == "__main__":
         cnn_channels=cnn_channels, cnn_blocks=cnn_blocks,
         cell=args.cell,
         reinmax=args.reinmax,
+        deterministic_internal=args.deterministic,
         device=device, persistence_path=parameters_path
     ).to(device)
     ppo_learner = PPO(

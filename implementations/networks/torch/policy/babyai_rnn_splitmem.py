@@ -27,6 +27,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
                  value_size=1,
                  cell="lstm",
                  reinmax=False,
+                 deterministic_internal=False,
                  fusion_queries=4, fusion_layers=1,
                  device=None, 
                  persistence_path=None, first_load_path=None):
@@ -50,6 +51,15 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         With memory_dim == node_dim the write value is the whole top layer's state (no private memory).
         fusion_queries, fusion_layers: learned queries and cross-attention layers of the fusion read
         reinmax: straight-through the internal heads with the ReinMax surrogate instead of the softmax (see Straight_Through_Recurrent_Cell)
+        deterministic_internal: the internal heads act deterministically, by their argmax instead of a sample (the cell's
+            deterministic mode), so the graph ops are a fixed function of the history and only the context brings randomness;
+            then their entropy is logged but left out of the learner's entropy (it would only pull the logits flat).
+            At init a head's logits share an offset across contexts that is larger than their context-dependent part, and
+            learning keeps rebuilding one, so one or two choices would win everywhere; the cell therefore centers every
+            internal head's logits by their running mean over the acting batch (center_momentum, see
+            Straight_Through_Recurrent_Cell), so a choice is decided by the context. No choice can then win in most contexts.
+        logged: int_entropy, ext_entropy, and int_choice_entropy: the entropy of how often each int flag was taken over
+            the evaluated steps, 0 when the same flag was taken everywhere (with deterministic_internal: the argmax ignored the context)
         """
         memory_dim = memory_dim if memory_dim is not None else hidden_size
         if node_dim > memory_dim:
@@ -74,7 +84,7 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
         self.hidden_size = hidden_size
         # 1 for single-stream PPO (values squeezed to (batch, context)); 2 for ppo_graph_dual [extrinsic, intrinsic]
         self.value_size = value_size
-
+        self.deterministic_internal = deterministic_internal
         self.position_size = 2
         self.content_size = internal_state_size * node_dim + goal_size + inventory_size + width * height * channel
         # one recurrent layer per entry of layers, each with a memory_dim state; the stacked state is the memory
@@ -119,6 +129,9 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
             ],
             cell=cell,
             reinmax=reinmax,
+            deterministic=deterministic_internal,
+            # ~10 acting steps of the whole batch: short enough to follow each update's shift of the shared offset
+            center_momentum=0.9 if deterministic_internal else None,
         )
 
         self.head_ext = nn.Sequential(
@@ -355,9 +368,20 @@ class Policy_Core(Base_Policy_Core, Actor_Network, Policy_Value_Network):
             [p[:, :-1, :] for p in internal_params], [available_flags, None, None]
         )
         ext_entropy = probs_ext.entropy()
+        with torch.no_grad():
+            # how the int flags taken while acting spread over the evaluated steps: 0 if the same flag was taken everywhere
+            taken = selected_action[:, :, 1].long().clamp(0, self.int_action_size - 1)
+            frequency = nn.functional.one_hot(taken, num_classes=self.int_action_size).float().mean(dim=(0, 1))
+            choice_entropy = -(frequency * torch.log(frequency.clamp_min(1e-12))).sum()
         # logged separately by the learner (ppo_graph reads last_entropy_parts); uniform internal heads give the sum of ln(head sizes)
-        self.last_entropy_parts = {"int_entropy": internal_entropy.detach(), "ext_entropy": ext_entropy.detach()}
-        return probs_ext.log_prob(selected_action[:, :, 0]), ext_entropy + internal_entropy, values
+        self.last_entropy_parts = {
+            "int_entropy": internal_entropy.detach(),
+            "ext_entropy": ext_entropy.detach(),
+            "int_choice_entropy": choice_entropy.expand_as(ext_entropy),
+        }
+        # deterministic internal heads act by their argmax: their entropy is not a policy's and is not regularized
+        entropy = ext_entropy if self.deterministic_internal else ext_entropy + internal_entropy
+        return probs_ext.log_prob(selected_action[:, :, 0]), entropy, values
 
 
     def unpack_action(self, packed_action):
@@ -531,5 +555,71 @@ if __name__ == "__main__":
     other_flag = contexts.clone()
     other_flag[:, 1, core.internal_pos] = (other_flag[:, 1, core.internal_pos] + 1) % 6
     assert not torch.allclose(internal_head_grads(contexts)[0], internal_head_grads(other_flag)[0]), "the gradient must depend on the taken output"
+
+    # deterministic internal heads: acting takes each head's masked argmax, learning replays it exactly, the entropy is the ext head's,
+    # and the heads still learn straight-through
+    det_core = Policy_Core(
+        int_action_size=6, ext_action_size=8,
+        node_dim=D, internal_state_size=1 + C,
+        goal_size=5, inventory_size=3,
+        width=7, height=7, channel=3,
+        dict_size=32, embedding_dim=8, pad_token_id=0,
+        hidden_size=32, layers=[1, 1], memory_dim=48,
+        cnn_channels=16, cnn_blocks=1,
+        cell="gru", deterministic_internal=True,
+        device=torch.device("cpu"),
+    )
+    contexts, actions = [], []
+    last_action = np.zeros((B, det_core.packed_action_size))
+    for t in range(T + 1):
+        last_int, last_ext, last_position, last_write = det_core.unpack_action(last_action)
+        context = det_core.pack_context(
+            b_reward=np.zeros(B), b_int=last_int, b_ext=last_ext, b_position=last_position, b_write=last_write,
+            b_memory_reset=np.full(B, t == 0), b_memory=det_core.unpack_memory(last_action), b_content=random_content(),
+        )
+        last_action = det_core.get_action(context[:, None], valid[:, t:t + 1])[:, -1]
+        contexts.append(context)
+        actions.append(last_action)
+    contexts = torch.tensor(np.stack(contexts, axis=1), dtype=torch.float32)
+    actions = torch.tensor(np.stack(actions, axis=1), dtype=torch.float32)
+    flags = det_core._split_valid_actions(valid[:, :T + 1])[0]
+    with torch.no_grad():
+        # the running center moved at every acting step; at the last one it is the current center, so recomputing reproduces it
+        internal_params = det_core.compute(contexts, flags)[1]
+        masked_flag_logits = internal_params[0][:, T].masked_fill(~flags[:, T], float("-inf"))
+        assert torch.equal(actions[:, T, 1].long(), masked_flag_logits.argmax(-1)), "the int flag must be the masked argmax of the centered logits"
+        for h in (1, 2):
+            assert torch.equal(actions[:, T, 1 + h].long(), internal_params[h][:, T].argmax(-1)), f"edge head {h} must be its centered argmax"
+
+    # the internal logits are centered by a running mean that only acting updates; it touches nothing else's forward value
+    cell = det_core.recurrent_cell
+    assert "recurrent_cell.logit_center" in det_core.state_dict() and "recurrent_cell.logit_center" not in core.state_dict(), \
+        "the center is saved in deterministic mode only, so other checkpoints keep loading"
+    with torch.no_grad():
+        center = cell.logit_center.clone()
+        det_core.get_log_probability_with_value(contexts, actions[:, :T], valid[:, :T])
+        assert torch.equal(center, cell.logit_center), "learning must not move the center"
+        cell.logit_center_ready.fill_(False)
+        det_core.get_action(contexts[:, :1], valid[:, :1])
+        first_params = det_core.compute(contexts[:, :1], flags[:, :1])[1]
+        for h, params in enumerate(first_params):
+            assert torch.allclose(params.mean(dim=(0, 1)), torch.zeros(params.shape[-1]), atol=1e-5), f"the first acting batch sets head {h}'s center"
+        before_log_probs, _, before_values = det_core.get_log_probability_with_value(contexts, actions[:, :T], valid[:, :T])
+        cell.logit_center.add_(torch.randn_like(cell.logit_center))
+        after_log_probs, _, after_values = det_core.get_log_probability_with_value(contexts, actions[:, :T], valid[:, :T])
+        assert torch.allclose(before_log_probs, after_log_probs, atol=1e-5) and torch.allclose(before_values, after_values, atol=1e-5), \
+            "the center must not change the ext log-probs or the values"
+    det_core.train()
+    assert not bool(cell.logit_center_ready), "switching to train mode must make the next acting batch re-estimate the center"
+    det_core.eval()
+
+    log_probs, entropy, _, _ = det_core.get_log_prob_with_value_aux(contexts, actions[:, :T], valid[:, :T])
+    assert torch.allclose(entropy, det_core.last_entropy_parts["ext_entropy"], atol=1e-6), "deterministic: the entropy must be the ext head's only"
+    choice_entropy = det_core.last_entropy_parts["int_choice_entropy"]
+    assert choice_entropy.shape == entropy.shape and 0 <= choice_entropy[0, 0] <= np.log(6) + 1e-6
+    det_core.zero_grad()
+    det_core.get_log_probability_with_value(contexts, actions[:, :T], valid[:, :T])[0][:, 1].sum().backward()
+    assert all(sum(p.grad.abs().sum() for p in head.parameters()) > 0 for head in det_core.recurrent_cell.heads), \
+        "deterministic internal heads must still be trained straight-through"
 
     print("All tests passed!")

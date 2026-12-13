@@ -236,6 +236,16 @@ class Straight_Through_Recurrent_Cell(nn.Module):
     evaluated at the taken output, into the heads; where it restarts the feedback is a constant.
     reinmax: categorical heads use the ReinMax surrogate (Liu et al. 2023, temperature 1) of the taken one-hot as E instead
     of the softmax; it needs only the taken output and the current logits, so it holds for outputs replayed from a rollout.
+    deterministic: sampling takes each head's mode instead of a draw (categorical: the masked argmax; continuous: the
+    Beta mean), so an output is a fixed function of the history and the randomness comes only from the context;
+    the straight-through feedback is unchanged (E is still the softmax / ReinMax surrogate or the Beta mean).
+    center_momentum: if set, every categorical head's logits have a running mean subtracted (an EMA, with this momentum,
+    of their mean over the batch), so a choice is decided by how the logits differ across contexts rather than by an
+    offset they share; the centered logits are the head's params everywhere (choice, E, entropy). The mean is updated
+    only while sampling (acting), at every step, so it tracks the current weights; the first sample sets it outright, as
+    does the first one after the module is switched to train mode (learning may move the shared offset by far more than
+    the logits vary across contexts, which the running mean would take many steps to follow).
+    Learning replays the taken outputs, so it never depends on the mean having been the same while acting.
 
     forward(x (batch, time, x_dims), prev_outputs (batch, time, output_size), prev_state (batch, time, state_dims),
             reset (batch, time) bool or None, masks list (num_heads) of (batch, time or fewer, size) bool or None, sample,
@@ -251,9 +261,12 @@ class Straight_Through_Recurrent_Cell(nn.Module):
               back in time. input_dims = x_dims + fn_dims.
     """
 
-    def __init__(self, output_dims, input_dims, hidden_dims, layers, heads, cell="lstm", reinmax=False):
+    def __init__(self, output_dims, input_dims, hidden_dims, layers, heads, cell="lstm", reinmax=False, deterministic=False,
+                 center_momentum=None):
         super().__init__()
         self.reinmax = reinmax
+        self.deterministic = deterministic
+        self.center_momentum = center_momentum
         for sample_type, _ in heads:
             if not isinstance(sample_type, Sample_Type):
                 raise ValueError(f"head sample type must be a Sample_Type, got {sample_type!r}")
@@ -284,6 +297,40 @@ class Straight_Through_Recurrent_Cell(nn.Module):
             )
             for sample_type, size in self.head_specs
         ])
+
+        if center_momentum is not None:
+            # registered only when centering, so other checkpoints keep loading strictly
+            categorical_sizes = [size for sample_type, size in self.head_specs if sample_type == Sample_Type.CATEGORICAL]
+            self.register_buffer("logit_center", torch.zeros(sum(categorical_sizes)))
+            self.register_buffer("logit_center_ready", torch.zeros((), dtype=torch.bool))
+
+
+    def train(self, mode=True):
+        if mode and self.center_momentum is not None:
+            # the weights are about to change: the next acting batch re-estimates the center from scratch
+            self.logit_center_ready.fill_(False)
+        return super().train(mode)
+
+
+    def _center(self, params, update):
+        # params: list (num_heads) of (batch, param_size); returns them with the running mean subtracted from the categorical ones,
+        # first folding this batch's mean into it when update
+        if self.center_momentum is None:
+            return params
+        categorical = [h for h, (sample_type, _) in enumerate(self.head_specs) if sample_type == Sample_Type.CATEGORICAL]
+        if update:
+            with torch.no_grad():
+                batch_mean = torch.concat([params[h].mean(dim=0) for h in categorical])
+                if self.logit_center_ready:
+                    self.logit_center.lerp_(batch_mean, 1 - self.center_momentum)
+                else:
+                    self.logit_center.copy_(batch_mean)
+                    self.logit_center_ready.fill_(True)
+        centers = self.logit_center.split([self.head_specs[h][1] for h in categorical])
+        params = list(params)
+        for h, center in zip(categorical, centers):
+            params[h] = params[h] - center
+        return params
 
 
     def reset_parameters(self):
@@ -325,6 +372,15 @@ class Straight_Through_Recurrent_Cell(nn.Module):
         return torch.concat(parts, dim=-1)
 
 
+    def _draw(self, d, sample_type):
+        # one head's output slots: a draw, or its mode when deterministic
+        if sample_type == Sample_Type.CATEGORICAL:
+            # masked categories have probability 0, so the argmax is always a valid one
+            index = d.probs.argmax(dim=-1) if self.deterministic else d.sample()
+            return index.unsqueeze(-1).float()
+        return d.mean if self.deterministic else d.sample()
+
+
     def _reinmax_expected(self, distributions, taken):
         # E with each categorical head's softmax replaced by the ReinMax surrogate of its taken one-hot D:
         # pi1 = softmax at value (D + pi0) / 2 but with pi0's logits gradient; E = 2 pi1 - pi0 / 2
@@ -361,7 +417,7 @@ class Straight_Through_Recurrent_Cell(nn.Module):
 
             step_input = x[:, t] if input_fn is None else torch.concat([x[:, t], input_fn(t, state, feedback)], dim=-1)
             output, state = self.recurrence.step(torch.concat([step_input, feedback], dim=-1), state)
-            params = [head(output) for head in self.heads]
+            params = self._center([head(output) for head in self.heads], update=sample)
             distributions = [self.distribution(h, p, _step_mask(m, t)) for h, (p, m) in enumerate(zip(params, masks))]
             expected = torch.concat([
                 d.probs if sample_type == Sample_Type.CATEGORICAL else d.mean
@@ -370,8 +426,7 @@ class Straight_Through_Recurrent_Cell(nn.Module):
 
             if sample:
                 samples.append(torch.concat([
-                    d.sample().unsqueeze(-1).float() if sample_type == Sample_Type.CATEGORICAL else d.sample()
-                    for d, (sample_type, _) in zip(distributions, self.head_specs)
+                    self._draw(d, sample_type) for d, (sample_type, _) in zip(distributions, self.head_specs)
                 ], dim=-1))
 
             step_params.append(params)
