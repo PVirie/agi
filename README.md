@@ -81,6 +81,11 @@ We recommend using [VSCode](https://code.visualstudio.com/) as the IDE for devel
     - We recommend using `.venv` as the default virtual environment directory.
     - Note that when building docker, python packages required for the experiment will be installed under `artifacts/pip_modules` directory. Except for pytorch, which will be installed in the docker image. To fix pylance, either refer to local install pytorch or use virtual environment on top.
 
+## Status (December 15th 2026)
+
+Right now Model 81 with stt performs best in miniboss exp (50% success rate)
+I suspect that the limitation is due to the model expressiveness rather than the graph mechanic that limits the performance.
+
 ## To do
 
 - [x] Implement core AGI algorithms
@@ -122,12 +127,12 @@ We recommend using [VSCode](https://code.visualstudio.com/) as the IDE for devel
 - [x] Model 81:
     - [x] Simplify 76 actions
     - [x] Gradient though all internal actions
-- [ ] Model 82: Discover for the sake of discovery
+- [x] Model 82: Discover for the sake of discovery
 - [ ] Experiments:
     - [x] flipflop dataset (model 76)
     - [x] minigrid block-unlock-pickup (model 76)
-    - [ ] babyai miniboss level (attention baseline)
-    - [ ] babyai miniboss level (rnn baseline)
-    - [ ] babyai miniboss level (model 81)
+    - [x] babyai miniboss level (attention baseline)
+    - [x] babyai miniboss level (rnn baseline)
+    - [x] babyai miniboss level (model 81)
     - [ ] babyai boss level (model 81)
     - [ ] atari montezuma's revenge
