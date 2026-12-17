@@ -247,29 +247,60 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
         return torch.stack(all_logits, dim=1), torch.stack(all_entropy, dim=1), torch.stack(all_weights, dim=1)
 
 
-    def supervised_loss(self, inputs, targets, focus_coef=0.0, ignore_index=-1, hard=None):
+    def loss_from_outputs(self, logits, focus_entropy, targets, step_mask=None, focus_coef=0.0, ignore_index=-1):
         """
-        Cross entropy on the graded steps (targets != ignore_index) + focus_coef * their mean focus_entropy.
-        inputs, targets: (batch, length), as utilities.word_problem.prepare_data builds them
-        returns loss and detached stats: ce, focus_entropy, accuracy (graded steps), success (all of a word's graded steps)
+        Cross entropy over the graded steps (targets != ignore_index) + focus_coef * the mean focus_entropy over the
+        steps in step_mask (default: the graded steps). Pass the steps inside each word as step_mask when only some are
+        graded (the identity task grades the last), so every read the model makes is pulled towards a hard selection.
+        logits (batch, steps, num_classes), focus_entropy and targets (batch, steps), step_mask (batch, steps) bool
+        returns loss and detached on-device totals (no host sync, so they can be summed over batches; see summarize):
+            ce (summed over graded steps), graded, correct (graded steps), focus_entropy (summed over step_mask), steps,
+            success (words whose graded steps are all correct), words
         """
         targets = targets.long()
-        logits, focus_entropy, _ = self.forward(inputs, num_steps=targets.shape[1], hard=hard)
         graded = targets != ignore_index
-        num_graded = graded.sum().clamp_min(1)
-        ce = F.cross_entropy(logits.reshape(-1, self.num_classes), targets.reshape(-1), ignore_index=ignore_index)
-        mean_entropy = (focus_entropy * graded).sum() / num_graded
-        loss = ce + focus_coef * mean_entropy
+        step_mask = graded if step_mask is None else step_mask
+        ce = F.cross_entropy(logits.float().reshape(-1, self.num_classes), targets.reshape(-1),
+                             ignore_index=ignore_index, reduction="sum")
+        entropy = (focus_entropy.float() * step_mask).sum()
+        loss = ce / graded.sum().clamp_min(1) + focus_coef * entropy / step_mask.sum().clamp_min(1)
 
         with torch.no_grad():
             correct = (logits.argmax(dim=-1) == targets) | ~graded
-            stats = {
-                "ce": ce.item(),
-                "focus_entropy": mean_entropy.item(),
-                "accuracy": ((correct & graded).sum() / num_graded).item(),
-                "success": correct.all(dim=-1).float().mean().item(),
+            totals = {
+                "ce": ce.detach(),
+                "graded": graded.sum(),
+                "correct": (correct & graded).sum(),
+                "focus_entropy": entropy.detach(),
+                "steps": step_mask.sum(),
+                "success": correct.all(dim=-1).sum(),
+                "words": torch.tensor(targets.shape[0], device=targets.device),
             }
-        return loss, stats
+        return loss, totals
+
+
+    @staticmethod
+    def summarize(totals):
+        """totals of loss_from_outputs, possibly summed over batches -> ce, focus_entropy, accuracy, success (floats)"""
+        totals = {key: float(value) for key, value in totals.items()}
+        return {
+            "ce": totals["ce"] / max(totals["graded"], 1),
+            "focus_entropy": totals["focus_entropy"] / max(totals["steps"], 1),
+            "accuracy": totals["correct"] / max(totals["graded"], 1),
+            "success": totals["success"] / max(totals["words"], 1),
+        }
+
+
+    def supervised_loss(self, inputs, targets, focus_coef=0.0, ignore_index=-1, hard=None):
+        """
+        loss_from_outputs over this core's outputs, with the focus penalty on every step inside a word.
+        inputs, targets: (batch, length), as utilities.word_problem.prepare_data builds them
+        returns loss and stats (summarize): ce, focus_entropy, accuracy (graded steps), success (all of a word's graded steps)
+        """
+        logits, focus_entropy, _ = self.forward(inputs, num_steps=targets.shape[1], hard=hard)
+        step_mask = inputs != self.pad_token_id if inputs.shape == targets.shape else None
+        loss, totals = self.loss_from_outputs(logits, focus_entropy, targets, step_mask, focus_coef, ignore_index)
+        return loss, self.summarize(totals)
 
 
 if __name__ == "__main__":

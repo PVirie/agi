@@ -128,6 +128,8 @@ I suspect that the limitation is due to the model expressiveness rather than the
     - [x] Simplify 76 actions
     - [x] Gradient though all internal actions
 - [x] Model 82: Discover for the sake of discovery
+- [ ] Model 87: Finite Attention Teacher and Graph Automation Student
+    - [ ] Minimum effort graph building algorithm
 - [ ] Experiments:
     - [x] flipflop dataset (model 76)
     - [x] minigrid block-unlock-pickup (model 76)
