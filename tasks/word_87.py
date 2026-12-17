@@ -112,9 +112,10 @@ def focus_coefficient(step, total_steps):
 
 
 def batch_tensors(data, index, length):
+    """inputs (batch, length), targets moved to their answering steps and the steps inside each word (batch, steps)"""
     inputs = data["inputs"][index, :length]
-    targets = data["targets"][index, :length]
-    return inputs, targets, inputs != TOKEN_PAD
+    step_targets, step_mask = core.align_targets(inputs, data["targets"][index, :length], IGNORE_INDEX)
+    return inputs, step_targets, step_mask
 
 
 def latest_checkpoint(path):
@@ -133,7 +134,8 @@ def evaluate(data, hard, batch_size, max_per_length=None, collect_reads=False, s
     """
     returns per-length and overall stats (Word_87_Core.summarize), plus top_mass: the share of a step's budget on its
     N largest weights (1 when the read is a hard selection);
-    collect_reads: also the read counts (steps, heads, items) summed over words, and the words reaching each step
+    collect_reads: also the read counts (steps, heads, items) summed over words, and the words reaching each step;
+                   items are inputs 0..width-1 then outputs by step, width the longest word
     """
     core.eval()
     lengths = data["lengths"]
@@ -150,6 +152,7 @@ def evaluate(data, hard, batch_size, max_per_length=None, collect_reads=False, s
     per_length, top_mass = {}, {}
     reads, reached = None, None
     width = int(lengths.max())
+    max_steps = core.num_steps_for(width)
     for start, end, length in batches:
         inputs, targets, step_mask = batch_tensors(data, order[start:end], length)
         with autocast():
@@ -165,16 +168,17 @@ def evaluate(data, hard, batch_size, max_per_length=None, collect_reads=False, s
         top_mass[length] = (mass_sum + (mass * valid).sum(), mass_count + valid.sum())
 
         if collect_reads:
-            # place the batch's items in a common layout: inputs 0..width-1, then outputs width..2*width-1
-            layout = torch.zeros(*weights.shape[:3], 2 * width, device=device)
+            # place the batch's items in a common layout: inputs 0..width-1, then the outputs of steps 0..max_steps-1
+            num_steps = weights.shape[1]
+            layout = torch.zeros(*weights.shape[:3], width + max_steps, device=device)
             layout[..., :length] = weights[..., :length]
-            layout[..., width: width + length] = weights[..., length: 2 * length]
+            layout[..., width: width + num_steps] = weights[..., length: length + num_steps]
             counts = (layout * step_mask[:, :, None, None]).sum(dim=0)
             if reads is None:
-                reads = torch.zeros(width, core.num_heads, 2 * width, device=device)
-                reached = torch.zeros(width, device=device)
-            reads[:length] += counts
-            reached[:length] += step_mask.sum(dim=0)
+                reads = torch.zeros(max_steps, core.num_heads, width + max_steps, device=device)
+                reached = torch.zeros(max_steps, device=device)
+            reads[:num_steps] += counts
+            reached[:num_steps] += step_mask.sum(dim=0)
 
     def finish(totals, mass):
         stats = Word_87_Core.summarize(totals)
@@ -194,32 +198,38 @@ def evaluate(data, hard, batch_size, max_per_length=None, collect_reads=False, s
     return result
 
 
-def item_label(m, width, relative_to=None):
-    source, index = ("x", m) if m < width else ("y", m - width)
-    if relative_to is None:
-        return f"{source}{index}"
-    return f"{source}[t{index - relative_to:+d}]".replace("[t+0]", "[t]")
+def item_label(m, width, step=None, token=None):
+    """x3: input 3, y2: step 2's output; relative (step and token given): inputs by the token, outputs by the step"""
+    if m < width:
+        return f"x{m}" if token is None else f"x[i{m - token:+d}]".replace("[i+0]", "[i]")
+    return f"y{m - width}" if step is None else f"y[t{m - width - step:+d}]"
 
 
-def read_patterns(reads, reached, width, top=8):
+def read_patterns(reads, reached, answers, top=8):
     """
-    From hard-read counts (steps, heads, 2 * width): per head the share of reads on inputs, the most read items
-    relative to the step (x[t-1]: the input one before the step, y[t-1]: the previous step's output), and per step
-    its most read items (x3: input 3, y2: step 2's output) with the share of words reading them.
+    From hard-read counts (steps, heads, width + steps) of words of one length (width tokens, answered at steps
+    `answers`): per head the share of reads on inputs and the most read items relative to the step t and the token i
+    it works towards, the next one it answers (x[i-1]: the token before it, y[t-1]: the previous step's output);
+    per step the token it answers, if any, and its most read items with the share of words reading them.
     """
+    width = len(answers)
+    token_at = [next(i for i, a in enumerate(answers) if a >= t) for t in range(answers[-1] + 1)]
     heads = []
     for h in range(reads.shape[1]):
         relative = Counter()
-        for t in range(width):
+        for t in range(len(token_at)):
             for m in np.flatnonzero(reads[t, h] > 0):
-                relative[item_label(m, width, relative_to=t)] += float(reads[t, h, m])
+                relative[item_label(m, width, step=t, token=token_at[t])] += float(reads[t, h, m])
         total = max(float(reads[:, h].sum()), 1.0)
         per_step = []
-        for t in range(width):
+        for t in range(len(token_at)):
             if reached[t] == 0:
                 continue
             ranked = [m for m in np.argsort(-reads[t, h])[:3] if reads[t, h, m] > 0]
-            per_step.append({"step": t, "items": [(item_label(m, width), float(reads[t, h, m] / reached[t])) for m in ranked]})
+            per_step.append({
+                "step": t, "answers": answers.index(t) if t in answers else None,
+                "items": [(item_label(m, width), float(reads[t, h, m] / reached[t])) for m in ranked],
+            })
         heads.append({
             "input_share": float(reads[:, h, :width].sum()) / total,
             "relative": [(label, count / total) for label, count in relative.most_common(top)],
@@ -242,7 +252,8 @@ def write_report(path, report):
         f"# word_87: {config['task']} {config['group']}, k = {config['length']}",
         "",
         f"Generated {report['generated']}. accuracy: graded steps correct; success: every graded step of a word correct "
-        f"(the papers' metric). Hard: exactly the top-{config['bandwidth']} items per head (the finite-context model); "
+        f"(the papers' metric). {config['steps_per_token']:g} recurrent steps per token. "
+        f"Hard: exactly the top-{config['bandwidth']} items per head (the finite-context model); "
         "soft: the relaxed reads it trains with. top-N mass: the share of a read's budget on its N largest weights.",
         "",
         "## Test (length-k words not in train)",
@@ -262,14 +273,16 @@ def write_report(path, report):
             f"### Head {h}",
             "",
             f"Reads on inputs: {head['input_share']:.1%}, on past outputs: {1 - head['input_share']:.1%}. "
-            "Most read items relative to step t (x: input, y: output; share of the head's reads):",
+            "Most read items, inputs relative to the token i the step works towards (x[i-1]: the token before it), "
+            "outputs relative to the step t (y[t-1]: the previous step's output); share of the head's reads:",
             "",
             ", ".join(f"{label} {share:.1%}" for label, share in head["relative"]),
             "",
-            "| step | most read items (share of words) |",
-            "|---|---|",
+            "| step | answers token | most read items (share of words) |",
+            "|---|---|---|",
         ]
-        lines += [f"| {s['step']} | " + ", ".join(f"{label} {share:.1%}" for label, share in s["items"]) + " |"
+        lines += [f"| {s['step']} | {'' if s['answers'] is None else s['answers']} | "
+                  + ", ".join(f"{label} {share:.1%}" for label, share in s["items"]) + " |"
                   for s in head["per_step"]]
         lines.append("")
     training = report["training"]
@@ -409,8 +422,10 @@ if __name__ == "__main__":
     parser.add_argument("--train-size",                 type=float, default=0.8, help="Fraction of the length-k words in train. Default is 0.8.")
     parser.add_argument("--scale",              "-s",   type=str, default="medium", choices=["small", "medium", "large"], help="The scale of the network. Default is 'medium'.")
     parser.add_argument("--cell",               "-cell", type=str, default="gru", choices=["lstm", "gru", "residual"], help="Recurrent cell. Default is 'gru'.")
-    parser.add_argument("--bandwidth",          "-n",   type=int, default=2, help="Items each head reads per step (N). Default is 2.")
-    parser.add_argument("--heads",                      type=int, default=2, help="Attention heads, each with its own bandwidth. Default is 2.")
+    parser.add_argument("--bandwidth",          "-n",   type=int, default=4, help="Items each head reads per step (N). Default is 4.")
+    parser.add_argument("--heads",                      type=int, default=1, help="Attention heads, each with its own bandwidth. Default is 1.")
+    parser.add_argument("--steps-per-token",    "-spt", type=float, default=1, help="Recurrent steps per token r: a length-L word runs ceil(r * L) steps, "
+                                                        "its token i answered at step ceil((i + 1) * S / L) - 1. At least 1. Default is 1.")
     parser.add_argument("--focus-coef",                 type=float, default=0.1, help="Weight of the focus entropy penalty. Default is 0.1.")
     parser.add_argument("--focus-warmup",               type=float, default=0.25, help="Fraction of training over which the focus penalty ramps up from 0. Default is 0.25.")
     parser.add_argument("--epochs",             "-e",   type=int, default=20, help="Training epochs. Default is 20.")
@@ -434,11 +449,13 @@ if __name__ == "__main__":
 
     if args.length < 2:
         parser.error("--length must be at least 2")
+    if args.steps_per_token < 1:
+        parser.error("--steps-per-token must be at least 1")
     if args.task == "identity" and args.group != "A5":
         parser.error("the identity task is PaTH's A5 task; --group applies to the tagging task only")
 
     experiment_path = (f"{APP_ROOT}/experiments/word_87_{args.task}_{args.group}_k_{args.length}"
-                       f"{'_generated' if args.generate else ''}_n_{args.bandwidth}_h_{args.heads}"
+                       f"{'_generated' if args.generate else ''}_n_{args.bandwidth}_h_{args.heads}_r_{args.steps_per_token:g}"
                        f"_size_{args.scale}_cell_{args.cell}_a")
     parameters_path = f"{experiment_path}/parameters"
     if args.reset and os.path.exists(experiment_path):
@@ -490,6 +507,7 @@ if __name__ == "__main__":
         node_dim=node_dim,
         hidden_size=hidden_size, layers=layers,
         bandwidth=args.bandwidth, num_heads=args.heads,
+        steps_per_token=args.steps_per_token,
         pad_token_id=TOKEN_PAD,
         cell=args.cell,
         device=device, persistence_path=parameters_path,
@@ -516,6 +534,7 @@ if __name__ == "__main__":
         training_info = train(train_data, test_data, experiment_path)
 
     logging.info("Evaluating the test set.")
+    test_length = int(test_data["lengths"].max())  # every test word has length k
     test_hard = evaluate(test_data, hard=True, batch_size=args.eval_batch_size, collect_reads=True)
     test_soft = evaluate(test_data, hard=False, batch_size=args.eval_batch_size)
     logging.info("Evaluating a train sample per length.")
@@ -534,7 +553,8 @@ if __name__ == "__main__":
         "training": training_info,
         "test": {"hard": {"overall": test_hard["overall"]}, "soft": {"overall": test_soft["overall"]}},
         "train": {"hard": {key: train_hard[key] for key in ("overall", "per_length")}},
-        "read_patterns": read_patterns(test_hard["reads"], test_hard["reached"], int(test_data["lengths"].max())),
+        "read_patterns": read_patterns(test_hard["reads"], test_hard["reached"], core.answer_steps(
+            torch.tensor([test_length]), test_length)[0].tolist()),
     }
     write_report(experiment_path, report)
     logging.info(f"Report written to {experiment_path}/report.md")

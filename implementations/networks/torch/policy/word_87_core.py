@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -71,7 +73,7 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
                  hidden_size, layers,
                  bandwidth=4,
                  num_heads=1,
-                 max_steps=None,
+                 steps_per_token=1,
                  memory_dim=None,
                  pad_token_id=0,
                  cell="gru",
@@ -93,7 +95,10 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
         items per head, in training mode a relaxation of that (soft) whose binary entropy (focus_entropy) can be
         penalized to pull the weights towards 0 / 1, i.e. to a limited context.
         num_tokens: input vocabulary, pad included; pad positions are not attendable
-        max_len: longest input; max_steps: most recurrent steps (default max_len)
+        max_len: longest input
+        steps_per_token r: a word of length L runs S = ceil(r * L) recurrent steps, and its token i is answered at step
+                           ceil((i + 1) * S / L) - 1 (spread over the steps, the last token at the last step);
+                           see num_steps_for and align_targets
         memory_dim: per-layer recurrent state width (default hidden_size)
         """
         nn.Module.__init__(self)
@@ -104,11 +109,14 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads})")
         if bandwidth < 1:
             raise ValueError("bandwidth must be at least 1")
+        if steps_per_token < 1:
+            raise ValueError("steps_per_token must be at least 1: a word needs a step to answer each token")
 
         self.num_tokens = num_tokens
         self.num_classes = num_classes
         self.max_len = max_len
-        self.max_steps = max_steps if max_steps is not None else max_len
+        self.steps_per_token = steps_per_token
+        self.max_steps = self.num_steps_for(max_len)
         self.node_dim = node_dim
         self.hidden_size = hidden_size
         self.bandwidth = bandwidth
@@ -178,10 +186,48 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
         return x.reshape(*x.shape[:-1], self.num_heads, self.head_dim).transpose(-3, -2)
 
 
+    def num_steps_for(self, length):
+        """recurrent steps of a word of length L: ceil(steps_per_token * L); length an int or an int tensor"""
+        # the epsilon keeps float error (1.1 * 10 = 11.000000000000002) from adding a step
+        if torch.is_tensor(length):
+            return torch.ceil(length * self.steps_per_token - 1e-6).long()
+        return math.ceil(length * self.steps_per_token - 1e-6)
+
+
+    def answer_steps(self, lengths, width):
+        """
+        the step answering each token: ceil((i + 1) * S / L) - 1 for a word of length L running S steps
+        lengths (batch,) int tensor, width: tokens per row -> (batch, width) long; positions past a word's end get -1
+        """
+        lengths = lengths.long()[:, None]
+        steps = self.num_steps_for(lengths)
+        i = torch.arange(width, device=lengths.device)[None]
+        answer = ((i + 1) * steps + lengths - 1).div(lengths.clamp_min(1), rounding_mode="floor") - 1
+        return torch.where(i < lengths, answer, torch.full_like(answer, -1))
+
+
+    def align_targets(self, inputs, targets, ignore_index=-1):
+        """
+        Move the per-token targets to the steps answering them (answer_steps); the other steps are ignore_index.
+        inputs, targets: (batch, width), each word's tokens first and pad_token_id after
+        returns step_targets (batch, num_steps_for(width)) and step_mask (batch, same): the steps inside each word,
+                the ones whose reads the focus penalty covers
+        """
+        lengths = (inputs != self.pad_token_id).sum(dim=-1)
+        num_steps = self.num_steps_for(inputs.shape[1])
+        answer = self.answer_steps(lengths, inputs.shape[1])
+        # tokens past a word's end go to a spare last column, dropped below
+        answer = torch.where(answer < 0, torch.full_like(answer, num_steps), answer)
+        step_targets = torch.full((inputs.shape[0], num_steps + 1), ignore_index, dtype=torch.long, device=inputs.device)
+        step_targets.scatter_(1, answer, targets.long())
+        step_mask = torch.arange(num_steps, device=inputs.device)[None] < self.num_steps_for(lengths)[:, None]
+        return step_targets[:, :num_steps], step_mask
+
+
     def forward(self, inputs, num_steps=None, hard=None):
         """
         inputs: (batch, length) token ids, pad_token_id past each word's end
-        num_steps: recurrent steps (default length); hard: top-bandwidth reads (default: in eval mode)
+        num_steps: recurrent steps (default num_steps_for(length)); hard: top-bandwidth reads (default: in eval mode)
         returns
             logits (batch, num_steps, num_classes): the class of every step's external output
             focus_entropy (batch, num_steps): per step, the binary entropy of its weights per unit of bandwidth,
@@ -190,7 +236,7 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
                     outputs not yet written at a step have weight 0
         """
         batch_size, length = inputs.shape
-        num_steps = length if num_steps is None else num_steps
+        num_steps = self.num_steps_for(length) if num_steps is None else num_steps
         if length > self.max_len:
             raise ValueError(f"input length {length} exceeds max_len {self.max_len}")
         if num_steps > self.max_steps:
@@ -293,13 +339,14 @@ class Word_87_Core(nn.Module, Safe_nn_Module):
 
     def supervised_loss(self, inputs, targets, focus_coef=0.0, ignore_index=-1, hard=None):
         """
-        loss_from_outputs over this core's outputs, with the focus penalty on every step inside a word.
+        loss_from_outputs over this core's outputs, targets aligned to their answering steps (align_targets) and
+        the focus penalty on every step inside a word.
         inputs, targets: (batch, length), as utilities.word_problem.prepare_data builds them
         returns loss and stats (summarize): ce, focus_entropy, accuracy (graded steps), success (all of a word's graded steps)
         """
-        logits, focus_entropy, _ = self.forward(inputs, num_steps=targets.shape[1], hard=hard)
-        step_mask = inputs != self.pad_token_id if inputs.shape == targets.shape else None
-        loss, totals = self.loss_from_outputs(logits, focus_entropy, targets, step_mask, focus_coef, ignore_index)
+        step_targets, step_mask = self.align_targets(inputs, targets, ignore_index)
+        logits, focus_entropy, _ = self.forward(inputs, num_steps=step_targets.shape[1], hard=hard)
+        loss, totals = self.loss_from_outputs(logits, focus_entropy, step_targets, step_mask, focus_coef, ignore_index)
         return loss, self.summarize(totals)
 
 
@@ -328,6 +375,16 @@ if __name__ == "__main__":
     assert torch.allclose(sharp, hard, atol=1e-3), "sharp soft weights must match the hard selection"
     assert torch.equal(hard.sum(-1), n)
     print("bandwidth_weights OK")
+
+    # steps_per_token 1.5: L = 4 runs 6 steps answering at 1, 2, 4, 5; L = 3 runs 5 steps answering at 1, 3, 4
+    spread = Word_87_Core(num_tokens=5, num_classes=30, max_len=4, node_dim=8, hidden_size=8, layers=[1], steps_per_token=1.5)
+    step_targets, step_mask = spread.align_targets(torch.tensor([[1, 2, 3, 4], [1, 2, 3, 0]]),
+                                                   torch.tensor([[10, 11, 12, 13], [20, 21, 22, -1]]))
+    assert step_targets.tolist() == [[-1, 10, 11, -1, 12, 13], [-1, 20, -1, 21, 22, -1]], step_targets
+    assert step_mask.tolist() == [[True] * 6, [True] * 5 + [False]], step_mask
+    assert spread.max_steps == 6 and spread(torch.tensor([[1, 2, 3, 4]]))[0].shape == (1, 6, 30)
+    assert spread.num_steps_for(torch.tensor([10])).item() == spread.num_steps_for(10) == 15
+    print("steps_per_token OK")
 
     # the core: shapes, causality of the written outputs, and a short fit of a prefix-sum task
     num_classes, length = 5, 6
